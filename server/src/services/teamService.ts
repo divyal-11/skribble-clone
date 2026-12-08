@@ -1,4 +1,5 @@
 import { redis } from "../lib/redis.js";
+import { patchPlayerFieldAtomic } from "../lib/redisScripts.js";
 import { Player, TeamId } from "../types/events.js";
 import { getRoomPlayers } from "./playerService.js";
 import { getRoom, ROOM_TTL } from "./roomService.js";
@@ -6,24 +7,24 @@ import { getRoom, ROOM_TTL } from "./roomService.js";
 export const AVAILABLE_TEAMS: TeamId[] = ["red", "blue", "green", "yellow"];
 
 /**
- * Assigns or switches a player's team in Redis
+ * Assigns or switches a player's team atomically in Redis
  */
 export async function setPlayerTeam(
   roomId: string,
   playerId: string,
   teamId: TeamId
 ): Promise<Player | null> {
-  const playersKey = `room:${roomId}:players`;
-  const raw = await redis.hget(playersKey, playerId);
-  if (!raw) return null;
+  const updatedJson = await patchPlayerFieldAtomic(
+    roomId,
+    playerId,
+    "teamId",
+    teamId,
+    ROOM_TTL
+  );
+  if (!updatedJson) return null;
 
-  const player = JSON.parse(raw) as Player;
-  player.teamId = teamId;
-
-  await redis.hset(playersKey, playerId, JSON.stringify(player));
-  await redis.expire(playersKey, ROOM_TTL);
-
-  return player;
+  const players = await getRoomPlayers(roomId);
+  return players.find((p) => p.id === playerId) || (JSON.parse(updatedJson) as Player);
 }
 
 /**

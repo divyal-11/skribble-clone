@@ -8,7 +8,12 @@ import { startGameInRoom } from "../../services/turnService.js";
 import { getRoomPlayers } from "../../services/playerService.js";
 import { getWordOptionsForRoom } from "../../services/wordService.js";
 import { autoBalanceTeams, getTeamScores } from "../../services/teamService.js";
-import { startWordChoiceTimer } from "../../services/timeServices.js";
+import {
+  startWordChoiceTimer,
+  stopIntermissionTimer,
+  stopTurnTimer,
+  stopWordChoiceTimer,
+} from "../../services/timeServices.js";
 import { getRoom } from "../../services/roomService.js";
 
 type AppServer = Server<
@@ -36,6 +41,10 @@ export function handleStartGame(io: AppServer, socket: AppSocket) {
       console.warn(`⚠️ Cannot start game in room ${cleanRoomId}: ${result.error}`);
       return;
     }
+
+    stopTurnTimer(cleanRoomId);
+    stopWordChoiceTimer(cleanRoomId);
+    stopIntermissionTimer(cleanRoomId);
 
     const players = await getRoomPlayers(cleanRoomId);
 

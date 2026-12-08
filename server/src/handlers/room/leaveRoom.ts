@@ -59,7 +59,9 @@ export function handleLeaveRoom(io: AppServer, socket: AppSocket) {
     if (playerId === roomBefore.currentDrawerId) {
       if (roomBefore.status === "choosing") {
         stopWordChoiceTimer(cleanRoomId);
-        await handleTurnEnd(io, cleanRoomId, "Drawer left!");
+        await handleTurnEnd(io, cleanRoomId, "Drawer left!", {
+          allowChoosing: true,
+        });
       } else if (roomBefore.status === "drawing") {
         await handleTurnEnd(io, cleanRoomId, "Drawer left!");
       }

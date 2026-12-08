@@ -109,7 +109,9 @@ export function handleDisconnect(io: AppServer, socket: AppSocket) {
             `⏱️ Choosing drawer ${playerId} left permanently. Advancing turn.`
           );
           stopWordChoiceTimer(currentRoomId);
-          await handleTurnEnd(io, currentRoomId, "Drawer disconnected!");
+          await handleTurnEnd(io, currentRoomId, "Drawer disconnected!", {
+            allowChoosing: true,
+          });
         } else if (currentRoom.status === "drawing") {
           console.log(
             `⏱️ Active drawer ${playerId} left permanently. Ending turn early.`

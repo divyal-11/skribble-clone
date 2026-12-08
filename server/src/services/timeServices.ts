@@ -5,14 +5,15 @@ import {
   SocketData,
   Player,
 } from "../types/events.js";
-import { getRoom } from "./roomService.js";
-import { getRoomPlayers, resetPlayerGuessed } from "./playerService.js";
+import { getRoom, ROOM_TTL } from "./roomService.js";
+import { getRoomPlayers } from "./playerService.js";
 import { advanceTurnInRoom } from "./turnService.js";
 import { clearRoomStrokes } from "./strokeService.js";
 import { maskWord } from "../lib/words.js";
 import { getWordOptionsForRoom, selectWordInRoom } from "./wordService.js";
 import { getTeamScores } from "./teamService.js";
 import { redis } from "../lib/redis.js";
+import { claimTurnEndAtomic } from "../lib/redisScripts.js";
 
 
 type AppServer = Server<
@@ -40,6 +41,7 @@ interface ChoiceTimer {
 
 const activeTimers = new Map<string, ActiveTimer>();
 const activeChoiceTimers = new Map<string, ChoiceTimer>();
+const activeIntermissionTimers = new Map<string, NodeJS.Timeout>();
 
 /**
  * Returns remaining seconds on the clock for a room (0 if not running)
@@ -80,6 +82,17 @@ export function stopWordChoiceTimer(roomId: string): void {
 }
 
 /**
+ * Stops and clears any running intermission timer for a room
+ */
+export function stopIntermissionTimer(roomId: string): void {
+  const timer = activeIntermissionTimers.get(roomId);
+  if (timer) {
+    clearTimeout(timer);
+    activeIntermissionTimers.delete(roomId);
+  }
+}
+
+/**
  * Executes server-authoritative word choice (used by both manual selection and auto-pick timeout)
  */
 export async function executeWordSelection(
@@ -89,21 +102,17 @@ export async function executeWordSelection(
   word: string,
   isAutoPick: boolean = false
 ): Promise<boolean> {
-  stopWordChoiceTimer(roomId);
-
   const cleanRoomId = roomId.trim().toUpperCase();
   const result = await selectWordInRoom(cleanRoomId, drawerId, word);
-  if (!result.success || !result.maskedWord || !result.word) {
+  if (!result.success || !result.maskedWord || !result.word || !result.roundEndsAt || !result.duration) {
     console.warn(`⚠️ Word selection failed: ${result.error}`);
     return false;
   }
 
-  const room = await getRoom(cleanRoomId);
-  const duration = Number(room?.drawTime) || 80;
-  const roundEndsAt = Date.now() + duration * 1000;
+  stopWordChoiceTimer(cleanRoomId);
 
-  await redis.hset(`room:${cleanRoomId}`, "roundEndsAt", roundEndsAt.toString());
-  await redis.del(`room:${cleanRoomId}:turnDeltas`);
+  const duration = result.duration;
+  const roundEndsAt = result.roundEndsAt;
 
   const roomSockets = await io.in(cleanRoomId).fetchSockets();
   const drawerSocket = roomSockets.find((s) => s.data.playerId === drawerId);
@@ -211,12 +220,14 @@ export async function pauseRoomDueToInsufficientPlayers(
 
   stopTurnTimer(roomId);
   stopWordChoiceTimer(roomId);
+  stopIntermissionTimer(roomId);
 
   await redis.hset(roomKey, {
     status: "waiting",
     currentDrawerId: "",
     currentWord: "",
   });
+  await redis.hincrby(roomKey, "turnEpoch", 1);
 
   await clearRoomStrokes(roomId);
   io.to(roomId).emit("drawData", { type: "clear", x: 0, y: 0 });
@@ -360,12 +371,18 @@ export async function triggerTurnEndEarly(
 /**
  * Advances to the next turn or ends the match after intermission
  */
-async function transitionToNextTurn(io: AppServer, roomId: string): Promise<void> {
-  await resetPlayerGuessed(roomId);
-  const nextTurn = await advanceTurnInRoom(roomId);
+async function transitionToNextTurn(
+  io: AppServer,
+  roomId: string,
+  expectedTurnEpoch?: number
+): Promise<void> {
+  const nextTurn = await advanceTurnInRoom(roomId, expectedTurnEpoch);
+  if (nextTurn.stale) {
+    console.log(`⏭️ Ignored stale turn transition for room ${roomId}`);
+    return;
+  }
 
   if (nextTurn.gameOver) {
-    await redis.hset(`room:${roomId}`, "status", "gameEnd");
     const finalPlayers = await getRoomPlayers(roomId);
     const finalScores: Record<string, number> = {};
     finalPlayers.forEach((p) => { finalScores[p.id] = p.score; });
@@ -422,19 +439,33 @@ async function transitionToNextTurn(io: AppServer, roomId: string): Promise<void
 }
 
 /**
- * Handles turn wrap-up, canvas clear, and schedules 5s intermission
+ * Atomically claims turn wrap-up (preventing double turn-end races),
+ * clears strokes, broadcasts scores, and schedules 5s intermission.
  */
 export async function handleTurnEnd(
   io: AppServer,
   roomId: string,
-  reasonOverride?: string
+  reasonOverride?: string,
+  options?: { allowChoosing?: boolean }
 ): Promise<void> {
+  const claim = await claimTurnEndAtomic(
+    roomId,
+    Boolean(options?.allowChoosing),
+    ROOM_TTL
+  );
+  if (!claim.claimed) {
+    console.log(
+      `⏭️ Turn end already claimed or invalid state in ${roomId} (current status: "${claim.currentStatus}")`
+    );
+    return;
+  }
+
   const timer = activeTimers.get(roomId);
   const startScores = timer?.startScores || {};
   stopTurnTimer(roomId);
   stopWordChoiceTimer(roomId);
+  stopIntermissionTimer(roomId);
 
-  const room = await getRoom(roomId);
   const players = await getRoomPlayers(roomId);
 
   // Read recorded turn deltas from Redis
@@ -456,9 +487,9 @@ export async function handleTurnEnd(
     }
   });
 
-  const revealedWord = room?.currentWord ?? "";
+  const revealedWord = claim.currentWord;
 
-  const nonDrawers = players.filter((p) => p.id !== room?.currentDrawerId);
+  const nonDrawers = players.filter((p) => p.id !== claim.currentDrawerId);
   const guessedCount = nonDrawers.filter((p) => p.hasGuessed).length;
   let reason = reasonOverride;
   if (!reason) {
@@ -492,7 +523,11 @@ export async function handleTurnEnd(
   io.to(roomId).emit("drawData", { type: "clear", x: 0, y: 0 });
 
   // 5s scorecard intermission before next turn/round
-  setTimeout(() => transitionToNextTurn(io, roomId), 5000);
+  const intermissionId = setTimeout(() => {
+    activeIntermissionTimers.delete(roomId);
+    void transitionToNextTurn(io, roomId, claim.turnEpoch);
+  }, 5000);
+  activeIntermissionTimers.set(roomId, intermissionId);
 }
 
 /**

@@ -1,12 +1,34 @@
 import { redis } from "../lib/redis.js";
+import { patchPlayerFieldAtomic } from "../lib/redisScripts.js";
 import { Player } from "../types/events.js";
 import { getRoom, RoomMeta, ROOM_TTL } from "./roomService.js";
 
-
+/**
+ * Fetches all room players and hydrates atomic scores and guessed status
+ * from dedicated Redis keys (scores Hash + guessed Set) in a single pipeline.
+ */
 export async function getRoomPlayers(roomId: string): Promise<Player[]> {
-  const playersRaw = await redis.hgetall(`room:${roomId}:players`);
-  if (!playersRaw) return [];
-  return Object.values(playersRaw).map((p) => JSON.parse(p) as Player);
+  const pipeline = redis.pipeline();
+  pipeline.hgetall(`room:${roomId}:players`);
+  pipeline.hgetall(`room:${roomId}:scores`);
+  pipeline.smembers(`room:${roomId}:guessed`);
+
+  const results = await pipeline.exec();
+  if (!results) return [];
+
+  const playersRaw = (results[0]?.[1] as Record<string, string>) || {};
+  const scoresRaw = (results[1]?.[1] as Record<string, string>) || {};
+  const guessedList = (results[2]?.[1] as string[]) || [];
+  const guessedSet = new Set(guessedList);
+
+  return Object.values(playersRaw).map((raw) => {
+    const p = JSON.parse(raw) as Player;
+    return {
+      ...p,
+      score: parseInt(scoresRaw[p.id] || "0", 10),
+      hasGuessed: guessedSet.has(p.id),
+    };
+  });
 }
 
 export async function addPlayerToRoom(
@@ -16,6 +38,8 @@ export async function addPlayerToRoom(
 ): Promise<{ room: RoomMeta; players: Player[]; isReconnect: boolean }> {
   const roomKey = `room:${roomId}`;
   const playersKey = `room:${roomId}:players`;
+  const scoresKey = `room:${roomId}:scores`;
+  const guessedKey = `room:${roomId}:guessed`;
 
   let room = await getRoom(roomId);
 
@@ -47,55 +71,73 @@ export async function addPlayerToRoom(
       gameMode: newRoom.gameMode || "Normal",
       teamCount: (newRoom.teamCount || 2).toString(),
       maxPlayers: (newRoom.maxPlayers || 8).toString(),
+      turnEpoch: "0",
     });
     room = newRoom;
   }
-  
-  //check if player already exists in the room(reconnection)
+
+  // Check if player already exists in the room (reconnection)
   const existingPlayerRaw = await redis.hget(playersKey, player.id);
   let isReconnect = false;
-  let finalPlayer = player;
+  let profilePlayer: Player = {
+    ...player,
+    score: 0,
+    hasGuessed: false,
+  };
 
   if (existingPlayerRaw) {
     isReconnect = true;
     const existing = JSON.parse(existingPlayerRaw) as Player;
-    //preserve existing score and guess state
-    finalPlayer = {
+    profilePlayer = {
       ...existing,
       connected: true,
       name: player.name || existing.name,
       teamId: player.teamId || existing.teamId,
+      score: 0,
+      hasGuessed: false,
     };
-    console.log(`🔄 Preserved existing score (${existing.score} pts) for reconnecting player ${player.id}`);    
   }
 
   // The room owner/host belongs to Blue Team by default (only in Team mode)
-  if (room.gameMode === "Team" && finalPlayer.id === room.hostId && !finalPlayer.teamId) {
-    finalPlayer.teamId = "blue";
+  if (room.gameMode === "Team" && profilePlayer.id === room.hostId && !profilePlayer.teamId) {
+    profilePlayer.teamId = "blue";
   }
 
-  await redis.hset(playersKey, player.id, JSON.stringify(finalPlayer));
-  await redis.expire(roomKey, ROOM_TTL);
-  await redis.expire(playersKey, ROOM_TTL);
+  const writePipeline = redis.pipeline();
+  writePipeline.hset(playersKey, player.id, JSON.stringify(profilePlayer));
+  writePipeline.expire(roomKey, ROOM_TTL);
+  writePipeline.expire(playersKey, ROOM_TTL);
+  writePipeline.expire(scoresKey, ROOM_TTL);
+  writePipeline.expire(guessedKey, ROOM_TTL);
+  await writePipeline.exec();
 
   const players = await getRoomPlayers(roomId);
-  return { room, players,isReconnect };
+  if (isReconnect) {
+    const reconnected = players.find((p) => p.id === player.id);
+    console.log(
+      `🔄 Preserved existing score (${reconnected?.score ?? 0} pts) for reconnecting player ${player.id}`
+    );
+  }
+
+  return { room, players, isReconnect };
 }
 
 export async function setPlayerConnectionStatus(
   roomId: string,
   playerId: string,
   connected: boolean
-): Promise<Player | null>{
-  const playersKey = `room:${roomId}:players`;
-  const playerRaw = await redis.hget(playersKey,playerId);
-  if(!playerRaw) return null;
+): Promise<Player | null> {
+  const updatedJson = await patchPlayerFieldAtomic(
+    roomId,
+    playerId,
+    "connected",
+    connected,
+    ROOM_TTL
+  );
+  if (!updatedJson) return null;
 
-  const player = JSON.parse(playerRaw) as Player;
-  player.connected = connected;
-  await redis.hset(playersKey,playerId,JSON.stringify(player));
-
-  return player;
+  const players = await getRoomPlayers(roomId);
+  return players.find((p) => p.id === playerId) || (JSON.parse(updatedJson) as Player);
 }
 
 export async function removePlayerFromRoom(
@@ -104,13 +146,27 @@ export async function removePlayerFromRoom(
 ): Promise<{ remainingPlayers: Player[]; newHostId?: string }> {
   const roomKey = `room:${roomId}`;
   const playersKey = `room:${roomId}:players`;
+  const scoresKey = `room:${roomId}:scores`;
+  const guessedKey = `room:${roomId}:guessed`;
 
-  await redis.hdel(playersKey, playerId);
+  const delPipeline = redis.pipeline();
+  delPipeline.hdel(playersKey, playerId);
+  delPipeline.hdel(scoresKey, playerId);
+  delPipeline.srem(guessedKey, playerId);
+  await delPipeline.exec();
+
   const remainingPlayers = await getRoomPlayers(roomId);
 
   if (remainingPlayers.length === 0) {
-    await redis.del(roomKey);
-    await redis.del(playersKey);
+    await redis.del(
+      roomKey,
+      playersKey,
+      scoresKey,
+      guessedKey,
+      `room:${roomId}:turnDeltas`,
+      `room:${roomId}:strokes`,
+      `room:${roomId}:wordpack`
+    );
     return { remainingPlayers: [] };
   }
 
@@ -125,20 +181,23 @@ export async function removePlayerFromRoom(
   return { remainingPlayers, newHostId };
 }
 
-//update redis and build the latest scoreboard for all players
+/**
+ * Atomically increments a player's score via HINCRBY and marks them as guessed via SADD.
+ */
 export async function updatePlayerScore(
   roomId: string,
   playerId: string,
   addedScore: number
 ): Promise<{ players: Player[]; updatedScores: Record<string, number> }> {
-  const playersKey = `room:${roomId}:players`;
-  const playerRaw = await redis.hget(playersKey, playerId);
-  if (playerRaw) {
-    const player = JSON.parse(playerRaw) as Player;
-    player.score += addedScore;
-    player.hasGuessed = true;
-    await redis.hset(playersKey, playerId, JSON.stringify(player));
-  }
+  const scoresKey = `room:${roomId}:scores`;
+  const guessedKey = `room:${roomId}:guessed`;
+
+  const pipeline = redis.pipeline();
+  pipeline.hincrby(scoresKey, playerId, addedScore);
+  pipeline.sadd(guessedKey, playerId);
+  pipeline.expire(scoresKey, ROOM_TTL);
+  pipeline.expire(guessedKey, ROOM_TTL);
+  await pipeline.exec();
 
   const players = await getRoomPlayers(roomId);
   const updatedScores: Record<string, number> = {};
@@ -149,33 +208,23 @@ export async function updatePlayerScore(
   return { players, updatedScores };
 }
 
-
-// resets hasguessed to false for  all players in the room for the new round
+/**
+ * Atomically resets guessed flags for all players in the room for a new turn.
+ */
 export async function resetPlayerGuessed(roomId: string): Promise<Player[]> {
-  const players = await getRoomPlayers(roomId);
-  const playerskey = `room:${roomId}:players`;
-
-  for (const player of players) {
-    player.hasGuessed = false;
-    await redis.hset(playerskey, player.id, JSON.stringify(player));
-  }
-  return players;
+  await redis.del(`room:${roomId}:guessed`);
+  return getRoomPlayers(roomId);
 }
 
-// Resets score to 0 and hasGuessed to false for all players when a new match/restart starts
+/**
+ * Atomically resets all player scores, guessed flags, and turn deltas for a new match.
+ */
 export async function resetAllPlayerScores(roomId: string): Promise<Player[]> {
-  const players = await getRoomPlayers(roomId);
-  const playersKey = `room:${roomId}:players`;
-  const updated: Player[] = [];
-
-  for (const player of players) {
-    player.score = 0;
-    player.hasGuessed = false;
-    await redis.hset(playersKey, player.id, JSON.stringify(player));
-    updated.push(player);
-  }
-
-  await redis.expire(playersKey, ROOM_TTL);
-  return updated;
+  await redis.del(
+    `room:${roomId}:scores`,
+    `room:${roomId}:guessed`,
+    `room:${roomId}:turnDeltas`
+  );
+  await redis.expire(`room:${roomId}:players`, ROOM_TTL);
+  return getRoomPlayers(roomId);
 }
-

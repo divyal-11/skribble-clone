@@ -1,10 +1,12 @@
 import { redis } from "../lib/redis.js";
+import { claimGameStartAtomic, commitNextTurnAtomic } from "../lib/redisScripts.js";
 import { getRoom, ROOM_TTL } from "./roomService.js";
-import { getRoomPlayers, resetAllPlayerScores } from "./playerService.js";
+import { getRoomPlayers } from "./playerService.js";
 import { RoomSettings } from "../types/events.js";
 
 /**
- * Starts a game: validates host, resets scores, shuffles turn order, and updates Redis
+ * Starts a game atomically: validates host & player count, claims transition
+ * from "waiting"|"gameEnd" -> "choosing", resets match scores, and sets turn order.
  */
 export async function startGameInRoom(
   roomId: string,
@@ -36,11 +38,7 @@ export async function startGameInRoom(
     return { success: false, error: "Need at least 2 connected players to start" };
   }
 
-  // 3. Reset all scores and turn deltas for a clean match/Play Again
-  await resetAllPlayerScores(roomId);
-  await redis.del(`room:${roomId}:turnDeltas`);
-
-  // 4. Establish Turn Order (shuffled connected player IDs)
+  // 3. Establish Turn Order (shuffled connected player IDs)
   const turnOrder = connectedPlayers.map((p) => p.id).sort(() => 0.5 - Math.random());
   const currentDrawerId = turnOrder[0];
 
@@ -54,7 +52,31 @@ export async function startGameInRoom(
   const teamCount = settings?.teamCount || room.teamCount || 2;
   const customWordsOnly = settings?.customWordsOnly ?? room.customWordsOnly ?? false;
 
-  // 5. Store Custom Words in Redis Set if provided
+  // 5. Atomically claim game start and wipe old match scores/deltas
+  const claim = await claimGameStartAtomic(roomId, {
+    hostId,
+    totalRounds,
+    drawTime,
+    wordCount,
+    hints,
+    language,
+    gameMode,
+    teamCount,
+    customWordsOnly,
+    turnOrder,
+    currentDrawerId,
+    ttlSeconds: ROOM_TTL,
+  });
+
+  if (claim.status !== "OK") {
+    const errorMsg =
+      claim.status === "ALREADY_STARTED"
+        ? `Game already started (status: ${claim.currentStatus})`
+        : "Cannot start game";
+    return { success: false, error: errorMsg };
+  }
+
+  // 6. Store Custom Words in Redis Set if provided
   const wordpackKey = `room:${roomId}:wordpack`;
   await redis.del(wordpackKey);
 
@@ -70,25 +92,6 @@ export async function startGameInRoom(
     }
   }
 
-  // 6. Update Redis State
-  const roomKey = `room:${roomId}`;
-  await redis.hset(roomKey, {
-    status: "choosing",
-    currentRound: "1",
-    totalRounds: totalRounds.toString(),
-    drawTime: drawTime.toString(),
-    wordCount: wordCount.toString(),
-    hints: hints.toString(),
-    language,
-    gameMode,
-    teamCount: teamCount.toString(),
-    customWordsOnly: customWordsOnly ? "true" : "false",
-    turnOrder: JSON.stringify(turnOrder),
-    turnIndex: "0",
-    currentDrawerId: currentDrawerId,
-  });
-  await redis.expire(roomKey, ROOM_TTL);
-
   return {
     success: true,
     turnOrder,
@@ -99,8 +102,12 @@ export async function startGameInRoom(
   };
 }
 
-export async function advanceTurnInRoom(roomId: string): Promise<{
+export async function advanceTurnInRoom(
+  roomId: string,
+  expectedTurnEpoch?: number
+): Promise<{
   gameOver: boolean;
+  stale?: boolean;
   currentDrawerId?: string;
   currentRound?: number;
   totalRounds?: number;
@@ -119,8 +126,12 @@ export async function advanceTurnInRoom(roomId: string): Promise<{
 
   if (connectedPlayers.length < 2) {
     console.warn(`⚠️ Fewer than 2 connected players in room ${roomId}. Ending game.`);
-    await redis.hset(roomKey, "status", "waiting");
-    return { gameOver: true };
+    const committed = await commitNextTurnAtomic(roomId, {
+      expectedTurnEpoch,
+      nextStatus: "waiting",
+      ttlSeconds: ROOM_TTL,
+    });
+    return { gameOver: true, stale: !committed };
   }
 
   let attempts = 0;
@@ -134,9 +145,14 @@ export async function advanceTurnInRoom(roomId: string): Promise<{
     }
 
     if (currentRound > totalRounds) {
-      await redis.hset(roomKey, "status", "gameEnd");
+      const committed = await commitNextTurnAtomic(roomId, {
+        expectedTurnEpoch,
+        nextStatus: "gameEnd",
+        ttlSeconds: ROOM_TTL,
+      });
       return {
         gameOver: true,
+        stale: !committed,
         totalRounds,
         currentRound,
       };
@@ -159,20 +175,27 @@ export async function advanceTurnInRoom(roomId: string): Promise<{
 
   if (!selectedDrawerId) {
     console.warn(`⚠️ No connected drawer found in turnOrder for room ${roomId}. Ending game.`);
-    await redis.hset(roomKey, "status", "gameEnd");
-    return { gameOver: true };
+    const committed = await commitNextTurnAtomic(roomId, {
+      expectedTurnEpoch,
+      nextStatus: "gameEnd",
+      ttlSeconds: ROOM_TTL,
+    });
+    return { gameOver: true, stale: !committed };
   }
 
-  // Save the new state
-  await redis.hset(roomKey, {
-    status: "choosing",
-    currentRound: currentRound.toString(),
-    turnIndex: turnIndex.toString(),
+  // Atomically commit the new turn and clear guessed flags
+  const committed = await commitNextTurnAtomic(roomId, {
+    expectedTurnEpoch,
+    nextStatus: "choosing",
+    currentRound,
+    turnIndex,
     currentDrawerId: selectedDrawerId,
-    currentWord: "",
+    ttlSeconds: ROOM_TTL,
   });
 
-  await redis.expire(roomKey, ROOM_TTL);
+  if (!committed) {
+    return { gameOver: false, stale: true };
+  }
 
   return {
     gameOver: false,

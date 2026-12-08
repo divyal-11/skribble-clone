@@ -4,13 +4,13 @@ import {
   ServerToClientEvents,
   SocketData,
 } from "../../types/events.js";
-import { getRoom } from "../../services/roomService.js";
-import { getRoomPlayers, updatePlayerScore } from "../../services/playerService.js";
+import { getRoom, ROOM_TTL } from "../../services/roomService.js";
+import { getRoomPlayers } from "../../services/playerService.js";
 import { isCloseGuess, calculateGuessScore } from "../../services/chatService.js";
 import { getRemainingTime, triggerTurnEndEarly } from "../../services/timeServices.js";
 import { checkRateLimit } from "../../services/rateLimiterService.js";
 import { getTeamScores } from "../../services/teamService.js";
-import { redis } from "../../lib/redis.js";
+import { recordCorrectGuessAtomic } from "../../lib/redisScripts.js";
 
 type AppServer = Server<
   ClientToServerEvents,
@@ -54,20 +54,29 @@ export function handleGuess(io:AppServer,socket:AppSocket){
     if(isCorrect){
         const remainingSeconds = await getRemainingTime(cleanRoomId);
         const score = calculateGuessScore(remainingSeconds, Number(room.drawTime) || 80);
-        const {players:updatedPlayers,updatedScores} = await updatePlayerScore(cleanRoomId, playerId, score);
-
-        // Record point delta for this turn
-        await redis.hincrby(`room:${cleanRoomId}:turnDeltas`, playerId, score);
-
         // Skribbl drawer bonus: drawer receives 25% of guesser's score
-        if (room.currentDrawerId && room.currentDrawerId !== playerId) {
-          const drawerBonus = Math.round(score * 0.25);
-          if (drawerBonus > 0) {
-            const { updatedScores: withDrawerScores } = await updatePlayerScore(cleanRoomId, room.currentDrawerId, drawerBonus);
-            Object.assign(updatedScores, withDrawerScores);
-            await redis.hincrby(`room:${cleanRoomId}:turnDeltas`, room.currentDrawerId, drawerBonus);
-          }
+        const drawerBonus =
+          room.currentDrawerId && room.currentDrawerId !== playerId
+            ? Math.round(score * 0.25)
+            : 0;
+
+        // Atomically verify status/turn, deduplicate guess via SADD, and increment both scores via HINCRBY
+        const claim = await recordCorrectGuessAtomic(
+          cleanRoomId,
+          playerId,
+          score,
+          drawerBonus,
+          ROOM_TTL
+        );
+        if (claim.status !== "OK") {
+          return;
         }
+
+        const updatedPlayers = await getRoomPlayers(cleanRoomId);
+        const updatedScores: Record<string, number> = {};
+        updatedPlayers.forEach((p) => {
+          updatedScores[p.id] = p.score;
+        });
 
         //privately send the secret word to the correct guesser to fill their masked blanks
         socket.emit("guessResult", {

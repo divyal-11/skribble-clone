@@ -6,7 +6,8 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "benchmark": "tsx scripts/loadTest.ts"
+    "benchmark": "tsx scripts/loadTest.ts",
+    "test:atomicity": "tsx scripts/testAtomicity.ts"
   },
   "dependencies": {
     "@socket.io/redis-adapter": "^8.3.0",
