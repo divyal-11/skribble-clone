@@ -64,41 +64,43 @@ Engineered from the ground up for low-latency vector stroke streaming, resilienc
                  ┌───────────────┴───────────────┐
                  ▼                               ▼
        [ Node.js Instance 1 ]          [ Node.js Instance 2 ]
-       (Token-Bucket Limiter)          (Token-Bucket Limiter)
+       (Zod Validation + ZSET Poller)  (Zod Validation + ZSET Poller)
                  │                               │
                  └───────────────┬───────────────┘
                                  │
                    [@socket.io/redis-adapter]
                                  ▼
                      [ Redis 7 Cluster / Store ]
-       ┌─────────────────────────┼─────────────────────────┐
-       ▼                         ▼                         ▼
- [room:{id}:players]      [room:{id}:strokes]       [Pub/Sub Channels]
- (Hashes / TTL 2h)       (Bounded Event Log)       (Inter-Node Fanout)
+   ┌──────────────────┬──────────────────┬──────────────────┬──────────────────┐
+   ▼                  ▼                  ▼                  ▼                  ▼
+[room:{id}]    [scores / guessed]  [strokes (5k cap)]  [timers:deadlines]  [Pub/Sub]
+(State & Epoch) (HINCRBY / SADD)   (1-RTT Lua Append)   (ZSET Scheduler)   (O(1) Fanout)
 ```
 
 ### 1. Parametric Normalized Vector Canvas (`[0, 1]`)
 - **Device-Agnostic Resolution**: Mouse and pointer inputs are converted to normalized unit floats between `0.0` and `1.0` before transmission. Drawings scale seamlessly across phones, tablets, and 4K displays with zero clipping or coordinate drift.
 - **Microsecond GPU Rasterization**: Instead of streaming heavy 50KB+ bitmap buffers, strokes are compact JSON vector primitives (~80 bytes), cutting network bandwidth by **over 99%**.
 
-### 2. Ephemeral Event-Sourced Stroke Log
-- Every validated stroke is appended to an ephemeral Redis list (`room:{roomId}:strokes`).
+### 2. Bounded Event-Sourced Stroke Log (1-RTT Lua)
+- Every validated stroke passes through a single atomic Redis Lua script (`appendStrokeAtomic`) that verifies `"drawing"` state, checks drawer ownership, caps history at **5,000 strokes per turn**, appends to `room:{roomId}:strokes`, and refreshes the 2-hour TTL in **one roundtrip**.
 - Late joiners or page-refreshing players receive the entire drawing history in a single `canvasSync` packet for instantaneous canvas hydration.
-- The stroke log is automatically bounded by the turn lifecycle and purged via `clearRoomStrokes` upon turn completion.
+- The stroke log is automatically purged via `clearRoomStrokes` upon turn completion or room pause.
 
-### 3. Server-Authoritative Anti-Cheat & Dynamic Word Masking
-- **Zero-Trust Information Asymmetry**: The secret word is never transmitted to non-drawers over the network until the turn ends.
-- **Space & Hyphen Preserving Word Masking**: Blanks preserve punctuation and spaces (e.g. `_ _ _ _ _` for single words, `_ _ _   _ _ _` for compound phrases, or `_ _ - _ _` for hyphenated words).
-- **Progressive Letter Hints**: At 50% and 75% elapsed turn time, the server randomly unveils unrevealed letter positions and broadcasts masked strings (e.g., `_ O _ _ E`).
+### 3. Zero-Trust Anti-Cheat, Zod Validation & Atomic Lua Concurrency
+- **Zero-Trust Word Masking & Choice Enforcement**: Offered word choices are stored in `room:{id}:wordOptions`; `wordSelect` is atomically verified via Lua (`SISMEMBER`) so drawers cannot inject arbitrary words, and the secret word stays on the server until turn end.
+- **Zod Runtime Validation & Room Cap**: All inbound socket payloads are validated with Zod (clamping canvas coordinates to `[0, 1]`, bounding brush sizes, hex colors, and chat/settings limits), and `maxPlayers` is atomically enforced for new joins (`joinPlayerAtomic`).
+- **Atomic Scoring & Turn Transitions**: Concurrent correct guesses are deduplicated via Redis `SADD` (`room:{id}:guessed`) and scored via `HINCRBY` (`room:{id}:scores`, `turnDeltas`) inside `recordCorrectGuessAtomic`, eliminating lost-update races. Turn ends (`claimTurnEndAtomic`), game starts, and room pauses are guarded by Lua `turnEpoch` checks so competing timers or disconnects cannot double-end a turn.
+- **Space & Hyphen Preserving Word Masking & Hints**: Blanks preserve punctuation and spaces (e.g. `_ _ _ _ _`, `_ _ _   _ _ _`), while progressive hints at 50% and 75% elapsed turn time persist revealed indices in Redis (`room:{id}:revealed`) across reconnects.
 - **Levenshtein Near-Miss Detection**: Catches typos within an edit distance of $\le 1$ (or $\le 2$ for longer words) and privately notifies the guesser (*"You are close!"*) without revealing the answer in room chat.
 - **Speed-Weighted Scoring & Drawer Bonus**: Guessers earn points proportional to speed:
   $$\text{Points} = 100 + \left(\frac{t_{\text{remaining}}}{t_{\text{total}}}\right) \times 400$$
   The active drawer receives a **25% bonus** for each player who successfully guesses their drawing.
 - **Turn-End Scorecard**: Intermission screen provides instant feedback with revealed words, highlighting guessers in **emerald green** with points earned and non-guessers in **rose red**.
 
-### 4. Resilient Session Persistence & 20s Disconnect Lease
-- **Transport vs. Domain Identity Decoupling**: Sockets authenticate using a deterministic client UUID stored in `sessionStorage`, freeing domain identity from transient `socket.id` churn.
-- **20-Second Disconnect Grace Period**: When a connection drops due to mobile network handoffs (Wi-Fi $\leftrightarrow$ 5G) or page reloads, a 20s lease preserves player scores, host privileges, and team assignments.
+### 4. Crash-Resilient Distributed Timers & 20s Disconnect Lease
+- **Redis Sorted Set (`ZSET`) Scheduler**: All turn deadlines, 15s word-choice timeouts, 50%/75% progressive hints, 5s intermissions, and 20s disconnect leases live in a shared Redis Sorted Set (`timers:deadlines`) polled with an atomic `ZRANGEBYSCORE` + `ZREM` Lua script—surviving server restarts and working across multiple nodes.
+- **Cross-Node Reconnect & Fast-Refresh Guard**: Returning players cancel their 20s grace deadline across any node via `ZREM`, restore `roundEndsAt` + revealed hint indices directly from Redis, and guard against stale socket `disconnect` races via `room:{id}:sockets`.
+- **O(1) Private Player Routing**: Each socket joins `player:{playerId}` on connect, replacing cluster-wide `fetchSockets()` discovery scans with direct targeted emits.
 - **Deterministic Host Election**: If the room host leaves or their 20s lease expires, host status migrates seamlessly to the next connected player.
 
 ### 5. Configurable Multi-Team Mode (2–4 Teams)
@@ -125,19 +127,27 @@ Engineered from the ground up for low-latency vector stroke streaming, resilienc
 * **Cooperative Team Podium**: Prominently crowns the **Winning Squad** with total combined points, team color styling, and individual contributor breakdowns.
 * **Seamless In-Game Layout**: The podium screen integrates directly into the 3-column in-game view, allowing players to celebrate in live chat and the host to trigger *Play Again* for instant rematching.
 
-### 8. Edge Rate Limiting & Backpressure Regulation
-- Per-socket in-memory token-bucket limiter protects the event loop and Redis from abusive macro drawing scripts and brute-force dictionary spam:
-  - `draw`: 50 burst / 40 refill per sec
-  - `guess`: 3 burst / 2 refill per sec
-  - `clearCanvas`: 2 burst / 1 refill per sec
+### 8. Hybrid Token-Bucket Rate Limiting & Operability
+- **Per-`playerId` Distributed & Local Limits**:
+  - `guess`: `5` burst / `3` refill per sec (Redis Lua token bucket keyed by `playerId` so reconnects/extra tabs cannot reset brute-force limits)
+  - `clearCanvas`: `5` burst / `2` refill per sec (Redis Lua token bucket)
+  - `joinRoom`: `10` burst / `2` refill per sec (Redis Lua token bucket)
+  - `/api/create-room`: `10` burst / `1` refill per sec (Redis Lua IP limit)
+  - `draw`: `500` burst / `350` refill per sec (fast local token bucket per `playerId` to protect the event loop without adding Redis latency on 350Hz brush streams)
+- **Production Lifecycle**: `/health` executes a timed `redis.ping()` readiness check (returning `503` if degraded), CORS is configurable via `CLIENT_URL`, and `SIGINT`/`SIGTERM` triggers graceful scheduler/Socket.IO/Redis shutdown.
 
 ---
 
-## 📊 Automated Load Testing Benchmark
+## 📊 Automated Benchmarks & Concurrency Tests
 
-The platform includes a standalone multi-room load testing suite (`server/scripts/loadTest.ts`) using synthetic concurrent Socket.IO clients.
+The platform includes both a **Redis Atomicity & Race-Condition Suite** (`server/scripts/testAtomicity.ts`) and a **Multi-Room WebSocket Benchmark** (`server/scripts/loadTest.ts`).
 
-Run the benchmark:
+Run the concurrency & atomicity suite (validates concurrent game starts, forged word rejection, `maxPlayers` cap, 30 simultaneous duplicate/overlapping guesses, 5-worker `ZSET` timer claiming, and rate limiting):
+```bash
+npm run test:atomicity --prefix server
+```
+
+Run the load-test benchmark:
 ```bash
 npm run benchmark --prefix server
 ```
@@ -147,21 +157,21 @@ npm run benchmark --prefix server
 =================================================
 🚀 DOODL.IO REAL-TIME WEBSOCKET BENCHMARK
 =================================================
-Target Server:      http://localhost:4000
 Concurrent Rooms:   5
 Total Clients:      20 (5 Drawers + 15 Guessers)
 Test Duration:      10s
-Stroke Rate/Room:   ~33 strokes/sec
+Stroke Rate/Room:   ~33 strokes/sec (~160 strokes/sec cluster)
 -------------------------------------------------
-Strokes Emitted:    1,583
-Strokes Received:   4,749
+Strokes Emitted:    1,591
+Strokes Received:   4,773
 Delivery Ratio:     100.0%
 -------------------------------------------------
-Min Latency:        1 ms
-Avg Latency:        3 ms
-p50 (Median):       3 ms
+Min Latency:        0 ms
+Avg Latency:        2 ms
+p50 (Median):       2 ms
 p95 Latency:        4 ms
-p99 Latency:        16 ms
+p99 Latency:        5 ms
+Max Latency:        6 ms
 =================================================
 ```
 
@@ -172,8 +182,8 @@ p99 Latency:        16 ms
 | Layer | Technologies |
 | :--- | :--- |
 | **Frontend** | [Next.js](https://nextjs.org/) (App Router), [React 19](https://react.dev/), [Tailwind CSS](https://tailwindcss.com/), [Lucide React](https://lucide.dev/), Custom Animated SVGs |
-| **Backend** | [Node.js](https://nodejs.org/), [Express](https://expressjs.com/), [Socket.IO 4.8](https://socket.io/), [TypeScript](https://www.typescriptlang.org/), [tsx](https://github.com/privatenumber/tsx) |
-| **Data & Pub/Sub**| [Redis 7](https://redis.io/), [ioredis](https://github.com/redis/ioredis), [@socket.io/redis-adapter](https://socket.io/docs/v4/redis-adapter/) |
+| **Backend** | [Node.js](https://nodejs.org/), [Express](https://expressjs.com/), [Socket.IO 4.8](https://socket.io/), [TypeScript](https://www.typescriptlang.org/), [Zod](https://zod.dev/), [tsx](https://github.com/privatenumber/tsx) |
+| **Data & Pub/Sub**| [Redis 7](https://redis.io/) (Hashes, Sets, Lists, Sorted Sets, Lua Scripts), [ioredis](https://github.com/redis/ioredis), [@socket.io/redis-adapter](https://socket.io/docs/v4/redis-adapter/) |
 | **Tooling** | ESLint, PostCSS, Docker Compose |
 
 ---
@@ -204,19 +214,19 @@ skribble-clone/
 │   │   │   ├── draw/           # Stroke ingestion & canvas clear dispatch
 │   │   │   ├── game/           # Word selection, Turn triggers, Game lifecycle
 │   │   │   └── room/           # Join, Leave, Disconnect lease, Team switching, Settings sync
-│   │   ├── lib/                # Redis client singleton, Multi-language dictionaries
-│   │   ├── services/           # RoomService, PlayerService, TimeService, TeamService, StrokeService, RateLimiter
+│   │   ├── lib/                # Redis singleton, Lua scripts (redisScripts.ts), Zod schemas, dictionaries
+│   │   ├── services/           # Room, Player, Scheduler (ZSET), Time, Turn, Word, Team, Stroke, RateLimiter
 │   │   ├── types/              # Server-side event interfaces & payload contracts
-│   │   └── index.ts            # HTTP server, Socket.IO & Redis adapter bootstrap
+│   │   └── index.ts            # HTTP server, Socket.IO, Redis adapter, scheduler & graceful shutdown
 │   ├── scripts/
-│   │   ├── loadTest.ts         # Multi-client automated WebSocket benchmark
-│   │   ├── testTeamMode.cjs    # Automated 2-4 team balancing, score projection test
-│   │   ├── testRoomSettingsAndTeams.cjs # Settings synchronization & dynamic team invite test
-│   │   └── captureFullTour.cjs # Headless screenshot automation suite
+│   │   ├── testAtomicity.ts    # Phase 1-3 concurrency, Lua atomicity, anti-cheat & ZSET test suite
+│   │   └── loadTest.ts         # Multi-client automated WebSocket benchmark
 │   └── package.json
 │
 ├── docs/
-│   └── screenshots/            # High-resolution visual walkthrough assets
+│   ├── screenshots/            # High-resolution visual walkthrough assets
+│   └── doodl_architecture_flowchart.jpg
+├── ARCHITECTURE_AND_DEFENSE.md # System architecture & interview defense guide
 └── README.md
 ```
 
@@ -252,7 +262,7 @@ npm install
 cat <<EOF > .env
 PORT=4000
 REDIS_URL=redis://localhost:6379
-CLIENT_ORIGIN=http://localhost:3000
+CLIENT_URL=http://localhost:3000
 EOF
 
 # Start in development mode (hot-reloading via tsx)
@@ -276,19 +286,16 @@ Open [http://localhost:3000](http://localhost:3000) in your browser. Open multip
 ## 🧪 Testing & Validation
 
 ```bash
-# 1. Typecheck client
+# 1. Typecheck and build client
 npm run build --prefix client
 
 # 2. Typecheck and build server
 npm run build --prefix server
 
-# 3. Test Room Settings & Dynamic Team Invite Links
-node scripts/testRoomSettingsAndTeams.cjs --prefix server
+# 3. Run live Redis concurrency, Lua atomicity, anti-cheat & ZSET scheduler tests
+npm run test:atomicity --prefix server
 
-# 4. Test Multi-Team Mode (2-4 Teams, Auto-Balancing, Squad Scores)
-node scripts/testTeamMode.cjs --prefix server
-
-# 5. Execute automated multi-room WebSocket benchmark
+# 4. Execute automated multi-room WebSocket benchmark (with server running)
 npm run benchmark --prefix server
 ```
 

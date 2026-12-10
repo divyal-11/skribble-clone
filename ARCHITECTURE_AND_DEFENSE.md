@@ -28,11 +28,11 @@ When the interviewer asks: **"Walk me through your Doodl.io project."**
 ### 🗣️ Say this exact script:
 > *"Doodl.io is a real-time multiplayer drawing and guessing game built with Next.js, Node.js, Socket.IO, and Redis.*
 > 
-> *Instead of storing active game state in regular JavaScript variables in Node.js memory—which would wipe games if the server restarts and prevents running multiple servers—I decoupled all room metadata, player scores, and stroke history into Redis.*
+> *Instead of storing active game state or timers in Node.js memory—which breaks across multiple servers and loses active games if the server crashes—I moved all room metadata, atomic `HINCRBY`/`SADD` scores, stroke history, and even all turn/grace deadlines (`ZSET`) into Redis.*
 > 
-> *I built an authoritative 5-state game machine to prevent cheating, an epoch-based timer system so players can't tamper with round clocks, a 20-second disconnect grace window with full canvas replay, and an in-memory token-bucket rate limiter to protect the Node.js event loop.*
+> *I built a server-authoritative 5-state machine backed by atomic Redis Lua scripts so concurrent guesses never drop updates and competing timers can never double-end a turn. I also added Zod validation, offered-word anti-cheat checks, a 20-second reconnect grace period with canvas replay, and hybrid `playerId` token-bucket rate limiting.*
 > 
-> *I also wrote an automated load test in TypeScript with 20 concurrent bot clients across 5 rooms. It sustained ~165 strokes per second with 100% delivery and a 4ms p95 latency."*
+> *I wrote both an automated Redis concurrency test suite (`testAtomicity.ts`) and a 20-client load test (`loadTest.ts`), which hit 100% delivery at 2ms average / 4ms p95 latency."*
 
 ---
 
@@ -59,32 +59,34 @@ graph TB
         SocketClient["Socket.IO Client (socket.ts)<br/>auth: { playerId }"]
     end
 
-    subgraph Server["⚡ Node.js Server (Port 4000)"]
-        SocketServer["Socket.IO Server (index.ts)"]
-        Limiter["Token-Bucket Limiter (rateLimiterService.ts)<br/>draw: 350/s | guess: 3/s | clear: 2/s"]
-        StateMachine["5-State Machine (turnService.ts)<br/>waiting -> choosing -> drawing -> roundEnd -> gameEnd"]
-        TimerService["Epoch Timers (timeServices.ts)<br/>roundEndsAt = Date.now() + duration"]
+    subgraph Server["⚡ Stateless Node.js Server (Port 4000)"]
+        SocketServer["Socket.IO Server (index.ts)<br/>Joins private player:{id} rooms"]
+        Validation["Zod Schemas + Hybrid Limiter<br/>draw: 350/s | Redis guess: 3/s"]
+        StateMachine["5-State Machine + Lua Guards<br/>waiting -> choosing -> drawing -> roundEnd -> gameEnd"]
+        Scheduler["ZSET Scheduler (schedulerService.ts)<br/>500ms Atomic ZRANGEBYSCORE + ZREM"]
     end
 
     subgraph Redis["🧠 Redis 7 (Port 6379)"]
         RedisPubSub["Redis Pub/Sub Adapter<br/>(@socket.io/redis-adapter)"]
-        RoomHash["Hash: room:{id}<br/>status, currentWord, roundEndsAt"]
-        PlayerHash["Hash: room:{id}:players<br/>score, hasGuessed, connected"]
-        StrokeList["List: room:{id}:strokes<br/>RPUSH stroke history for replay"]
+        RoomHash["Hash: room:{id}<br/>status, currentWord, roundEndsAt, turnEpoch"]
+        PlayerScores["Hashes & Sets: scores (HINCRBY)<br/>guessed (SADD), wordOptions, revealed"]
+        StrokeList["List: room:{id}:strokes<br/>1-RTT Lua Append (5k cap)"]
+        TimerZSet["Sorted Set: timers:deadlines<br/>choice, hints, turnEnd, intermission, grace"]
     end
 
     Canvas --> SocketClient
     Session --> SocketClient
     SocketClient <-->|WebSocket| SocketServer
 
-    SocketServer --> Limiter
-    Limiter --> StateMachine
-    StateMachine --> TimerService
+    SocketServer --> Validation
+    Validation --> StateMachine
+    StateMachine --> Scheduler
 
     SocketServer <-->|Broadcast Packets| RedisPubSub
-    SocketServer -->|hset / hget| RoomHash
-    SocketServer -->|hset / hgetall| PlayerHash
-    SocketServer -->|rpush / lrange| StrokeList
+    SocketServer -->|Lua & HSET| RoomHash
+    SocketServer -->|HINCRBY / SADD| PlayerScores
+    SocketServer -->|Lua RPUSH / LRANGE| StrokeList
+    Scheduler -->|ZADD / Lua Pop| TimerZSet
 ```
 
 ---
@@ -94,12 +96,11 @@ graph TB
 ### Event 1: Drawing a Stroke
 * **File location:** [`client/src/components/canvas/useCanvasDrawing.ts`](file:///c:/Users/divya/Projects/skribble-clone/client/src/components/canvas/useCanvasDrawing.ts) $\rightarrow$ [`server/src/handlers/draw/onDraw.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/handlers/draw/onDraw.ts)
 
-1. **Player moves mouse:** The client captures `(x, y)` on the HTML5 canvas. It divides the pixel values by canvas width and height so they become normalized numbers between `0.0` and `1.0`.
-2. **Client emits event:** `socket.emit("draw", { stroke: { points: [{x, y}], color, width } })`.
-3. **Server checks rate limit:** `checkRateLimit(socket.id, "draw")`. If the user is spamming faster than 350 tokens/sec, the stroke is dropped.
-4. **Server checks authorization:** Verifies that `socket.data.playerId` is the designated `currentDrawerId` for that room.
-5. **Saved to Redis:** `strokeService.ts` calls `redis.rpush(`room:${roomId}:strokes`, JSON.stringify(stroke))`.
-6. **Broadcasted:** `socket.to(roomId).emit("draw", { stroke })`. Redis Pub/Sub forwards it to everyone else in the room.
+1. **Player moves mouse:** The client captures `(x, y)` on the HTML5 canvas and converts pixels into `[0, 1]` floats.
+2. **Client emits event:** `socket.emit("draw", { roomId, type, x, y, color, size })`.
+3. **Rate limit + Zod check:** `checkDrawRateLimit(playerId)` drops >350/s floods, and `drawPayloadSchema` clamps `x/y` to `[0, 1]` and validates color/size.
+4. **Single atomic Redis Lua call (`appendStrokeAtomic`):** Checks `status == "drawing"`, checks `currentDrawerId == playerId`, caps `LLEN < 5000`, appends via `RPUSH`, and refreshes TTL—all in **1 roundtrip**.
+5. **Broadcasted:** `socket.to(roomId).emit("drawData", stroke)`. Redis Pub/Sub forwards it to everyone else in the room.
 
 ---
 
@@ -126,20 +127,13 @@ graph TB
 * **File location:** [`server/src/handlers/room/disconnect.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/handlers/room/disconnect.ts) $\rightarrow$ [`server/src/handlers/room/joinRoom.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/handlers/room/joinRoom.ts)
 
 1. **Connection Drops:** The WebSocket disconnects.
-2. **Server doesn't delete the player:** Instead, in `disconnect.ts`, the server:
-   * Sets `connected: false` in Redis for that player.
-   * Starts a 20-second timer: `setTimeout(..., 20000)`.
-   * Broadcasts to the room that the player is temporarily disconnected.
+2. **Fast-refresh & Grace check:** In `disconnect.ts`, the server first verifies `room:{id}:sockets` matches `socket.id` (ignoring stale disconnects if the user already opened a newer socket). It then marks `connected: false` and schedules `grace|{roomId}|{playerId}` in the shared Redis Sorted Set (`timers:deadlines`) for +20s.
 3. **Player returns within 20 seconds:**
-   * When the player re-opens the page, Next.js reads their existing UUID from `sessionStorage.getItem('doodl_player_id')`.
-   * Socket connects with `auth: { playerId }`.
-   * In `joinRoom.ts`, `cancelDisconnectGracePeriod(playerId)` clears the 20-second timer.
-   * Player's status is set back to `connected: true`.
+   * Next.js sends their persistent `sessionStorage` UUID in `auth: { playerId }`.
+   * `joinRoom.ts` cancels the grace timer across **all** nodes via `ZREM`, restores `roundEndsAt` + revealed hint indices directly from Redis, and enforces `maxPlayers` only for new joins.
 4. **Canvas Replay (`canvasSync`):**
-   * Server executes `redis.lrange(`room:${roomId}:strokes`, 0, -1)`.
-   * Emits `socket.emit("canvasSync", { strokes })`.
-   * The client canvas loops through the strokes array and redraws the exact artwork in under 50ms.
-5. **What if 20 seconds pass?** The timer fires, permanently removes the player from the room, and if they were host, transfers host status to the next player.
+   * Server executes `redis.lrange(\`room:\${roomId}:strokes\`, 0, -1)` and emits `canvasSync` so the canvas redraws in under 50ms.
+5. **What if 20 seconds pass?** Any surviving server's 500ms ZSET poller pops the expired `grace` deadline atomically, evicts the player, transfers host if needed, and ends the turn if they were the drawer.
 
 ---
 
@@ -158,52 +152,44 @@ graph TB
     ```
   * Benchmark: Look at [`server/scripts/loadTest.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/scripts/loadTest.ts):
     * Runs 5 rooms $\times$ 4 clients per room = **20 concurrent clients**.
-    * Emits strokes at 30ms intervals ($\approx 33$ strokes/sec per room $\times 5$ rooms $\approx$ **165 strokes/sec**).
-    * Calculates median latency (3ms) and **p95 latency (4ms)** with 100% delivery.
+    * Emits strokes at 30ms intervals ($\approx 33$ strokes/sec per room $\approx$ **160 strokes/sec cluster**).
+    * Measured **2ms average**, **4ms p95**, and **5ms p99** latency with **100.0% delivery**.
 
 * **🗣️ How to explain it:**
-  > *"Most toy WebSocket projects keep rooms in a JavaScript `Map`. That causes two problems: if the server restarts, all games are deleted; and you can only ever run a single server.  
-  > In Doodl.io, I decoupled room state into Redis. I plugged `@socket.io/redis-adapter` into Socket.IO using two duplicated Redis clients—one for publishing and one for subscribing.  
-  > To prove it performs, I wrote a load test script in TypeScript (`loadTest.ts`) simulating 20 automated clients across 5 rooms. It sustained 165 strokes per second with a 4ms p95 latency."*
+  > *"Most toy WebSocket projects keep rooms and timers in JavaScript variables in memory. That causes two problems: if the server restarts, all active games vanish; and you can only ever run a single server.  
+  > In Doodl.io, I moved room state, atomic `HINCRBY`/`SADD` scores, and even timer deadlines (`ZSET`) into Redis, and plugged `@socket.io/redis-adapter` into Socket.IO using `pubClient` and `subClient`—plus private `player:{id}` rooms for $O(1)$ targeting.  
+  > To verify it, I wrote both a concurrency suite (`testAtomicity.ts`) and a 20-client load test (`loadTest.ts`), achieving 100% delivery at 4ms p95 latency."*
 
 ---
 
-### Bullet 2: Zero-Trust 5-State Machine & Epoch Timers
-> *"Constructed a zero-trust, server-authoritative 5-state machine with epoch-anchored timers and server-side word masking, preventing client clock manipulation and payload tampering."*
+### Bullet 2: Zero-Trust 5-State Machine, Lua Guards & Zod Validation
+> *"Constructed a zero-trust, server-authoritative 5-state machine with Redis Lua concurrency guards, Zod bounds validation, and offered-word checks, preventing client tampering and race conditions."*
 
 * **Where is this in the code?**
   * 5 States: Defined in [`server/src/types/events.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/types/events.ts): `"waiting" | "choosing" | "drawing" | "roundEnd" | "gameEnd"`.
-  * Managed in: [`server/src/services/turnService.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/services/turnService.ts).
-  * Word Masking: In [`server/src/handlers/game/wordSelect.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/handlers/game/wordSelect.ts):
-    * The secret word is stored **only in Redis** (`room.currentWord`).
-    * Guessers receive `maskedWord` (e.g. `_ _ _ _ _`).
-    * Non-drawers never receive the plaintext word over the WebSocket until `roundEnd`.
-  * Epoch Timers: In [`server/src/services/timeServices.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/services/timeServices.ts):
-    * Instead of a client countdown, the server sets `roundEndsAt = Date.now() + (drawTime * 1000)`.
-    * Remaining time is always `(roundEndsAt - Date.now()) / 1000`.
+  * Atomic Lua Transitions: In [`server/src/lib/redisScripts.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/lib/redisScripts.ts): `claimGameStartAtomic`, `claimWordSelectionAtomic` (verifies `SISMEMBER` against `wordOptions`), `claimTurnEndAtomic`, `claimRoomPauseAtomic`, and `commitNextTurnAtomic` (`turnEpoch` check).
+  * Zod Validation: [`server/src/lib/schemas.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/lib/schemas.ts) clamps `[0, 1]` coordinates and limits payload sizes across all handlers.
+  * Epoch Timers & Word Masking: `roundEndsAt` in Redis + `maskWord` in [`server/src/lib/words.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/lib/words.ts).
 
 * **🗣️ How to explain it:**
   > *"We follow a zero-trust model where the client is never trusted:  
-  > 1. In basic games, servers send the secret word to all clients and just hide it with CSS—meaning anyone opening Chrome DevTools can see the word. In our server, the word is sent only to the drawer. Guessers only get masked underscores. The real word stays in Redis.  
-  > 2. For timers, simple `setInterval` countdowns drift when the CPU is busy, and client timers can be manipulated. We anchor every round to an absolute epoch timestamp: `roundEndsAt = Date.now() + duration`. The remaining time is mathematically determined by the server, so no client can extend their drawing time."*
+  > 1. All incoming payloads are validated by Zod (`[0, 1]` coordinates, brush bounds, lengths), `wordSelect` is checked via Lua against the 3 offered words in Redis, and guessers only receive masked underscores while the real word stays in Redis.  
+  > 2. Concurrent guesses and competing turn-ending events are serialized inside atomic Redis Lua scripts (`SADD` + `HINCRBY` + `turnEpoch`), so simultaneous guesses never drop points and two timers can never double-end a turn."*
 
 ---
 
-### Bullet 3: 20s Disconnect Grace & Token-Bucket Rate Limiter
-> *"Established fault-tolerant state recovery with an append-only Redis stroke log and a 20s reconnect grace period, protecting the event loop via per-socket token-bucket rate limiting."*
+### Bullet 3: Crash-Resilient ZSET Timers, 20s Grace & Hybrid Rate Limiting
+> *"Built crash-resilient state recovery via a Redis ZSET deadline scheduler, 20s reconnect grace leases with canvas replay, and hybrid playerId-keyed Redis token-bucket rate limiting."*
 
 * **Where is this in the code?**
-  * 20s Grace Period: In [`server/src/handlers/room/disconnect.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/handlers/room/disconnect.ts) line 120 (`setTimeout(..., 20000)`).
-  * Canvas Replay: In [`server/src/handlers/room/joinRoom.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/handlers/room/joinRoom.ts) lines 96–99 (`socket.emit("canvasSync", { strokes })`).
-  * Token-Bucket Limiter: In [`server/src/services/rateLimiterService.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/services/rateLimiterService.ts):
-    * `draw`: capacity 500, refill 350 tokens/sec
-    * `guess`: capacity 5, refill 3 tokens/sec
-    * `clearCanvas`: capacity 5, refill 2 tokens/sec
-    * Checked at the top of `onDraw.ts` and `onGuess.ts`.
+  * Distributed `ZSET` Scheduler: [`server/src/services/schedulerService.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/services/schedulerService.ts) + `claimDueDeadlinesAtomic` polls `timers:deadlines` every 500ms (`choice`, `hint50`, `hint75`, `turnEnd`, `intermission`, `grace`).
+  * 20s Grace Period & Refresh Guard: [`server/src/handlers/room/disconnect.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/handlers/room/disconnect.ts) verifies `room:{id}:sockets` before marking offline and schedules `grace|{roomId}|{playerId}` in Redis.
+  * Canvas Replay & State Restore: [`server/src/handlers/room/joinRoom.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/handlers/room/joinRoom.ts) cancels the grace job via `ZREM`, restores `roundEndsAt` + `revealed` hints from Redis, and replays strokes via `canvasSync`.
+  * Hybrid Rate Limiter: [`server/src/services/rateLimiterService.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/src/services/rateLimiterService.ts) — `draw` (500 cap / 350s local per `playerId`), `guess` (5/3s), `clearCanvas` (5/2s), and `joinRoom` (10/2s) in Redis Lua keyed by `playerId`.
 
 * **🗣️ How to explain it:**
-  > *"In real life, people's Wi-Fi flickers or they accidentally refresh the page. Instead of kicking them out and losing their score, we give them a 20-second grace period. The tab preserves a UUID in `sessionStorage`. When they reconnect, the server restores their seat and replays all previous strokes from our Redis list (`RPUSH`/`LRANGE`).  
-  > To protect our single-threaded Node.js event loop from getting flooded by scripts or spam, I wrote an in-memory token-bucket rate limiter. For drawing, it allows a burst up to 500 tokens (for quick mouse curves) but caps steady rate at 350 strokes/second. For guessing, it allows 3 guesses/sec to stop dictionary bots."*
+  > *"Instead of Node's `setTimeout`—which vanishes if a server crashes or misses cross-node reconnects—every deadline lives in a Redis Sorted Set (`timers:deadlines`). When a player's Wi-Fi drops, we hold their score for 20s and restore the canvas (`LRANGE`) and remaining epoch timer on rejoin.  
+  > For abuse protection, low-frequency security events (`guess`, `clearCanvas`, `joinRoom`) use a distributed Redis Lua token bucket keyed by `playerId` so opening new tabs or reconnecting can't reset limits, while 350Hz drawing uses a fast local `playerId` bucket + 1-roundtrip Lua cap."*
 
 ---
 
@@ -244,10 +230,16 @@ graph TB
 
 ---
 
+  * **9. Lua Scripts (`server/src/lib/redisScripts.ts`):**
+    * `recordCorrectGuessAtomic`: Deduplicates simultaneous guesses via `SADD` and updates both guesser and drawer scores atomically via `HINCRBY`.
+    * `claimTurnEndAtomic` / `claimWordSelectionAtomic` / `claimGameStartAtomic` / `claimRoomPauseAtomic`: Ensures competing timers or simultaneous disconnects never double-trigger state transitions, and rejects `wordSelect` choices not in `room:{id}:wordOptions`.
+  * **10. O(1) Private Routing & Benchmark:** Every socket joins `player:{playerId}` on connect (eliminating cluster-wide `fetchSockets()` scans). In [`server/scripts/loadTest.ts`](file:///c:/Users/divya/Projects/skribble-clone/server/scripts/loadTest.ts), 20 concurrent clients sustained 1,591 strokes in 10s with **100.0% delivery**, **2ms avg**, and **4ms p95 / 5ms p99 latency**.
+
+---
+
 ## 🎯 Cheat Sheet Summary for Your Pocket:
 * **Ports:** Client: `3000` | Server: `4000` | Redis: `6379`
-* **Benchmark:** 20 clients (5 rooms $\times$ 4), 165 strokes/sec, 4ms p95 latency.
-* **5 States:** `waiting` $\rightarrow$ `choosing` $\rightarrow$ `drawing` $\rightarrow$ `roundEnd` $\rightarrow$ `gameEnd`.
-* **Grace Period:** 20 seconds.
-* **Draw Rate Limit:** 500 capacity, 350 tokens/sec.
-* **Guess Rate Limit:** 5 capacity, 3 tokens/sec.
+* **Benchmark:** 20 clients (5 rooms $\times$ 4), ~160 strokes/sec, 2ms avg / 4ms p95 / 5ms p99 latency, 100% delivery.
+* **5 States:** `waiting` $\rightarrow$ `choosing` $\rightarrow$ `drawing` $\rightarrow$ `roundEnd` $\rightarrow$ `gameEnd` (guarded by Redis Lua + `turnEpoch`).
+* **Timers:** 1 shared Redis Sorted Set (`timers:deadlines`) polled every 500ms via atomic `ZRANGEBYSCORE` + `ZREM`.
+* **Rate Limits:** `draw`: 500 cap / 350s local per `playerId`; `guess` (5/3s), `clearCanvas` (5/2s), `joinRoom` (10/2s) in Redis Lua keyed by `playerId`; `/api/create-room` (10/1s) keyed by IP.
