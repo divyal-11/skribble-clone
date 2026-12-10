@@ -226,7 +226,6 @@ skribble-clone/
 ├── docs/
 │   ├── screenshots/            # High-resolution visual walkthrough assets
 │   └── doodl_architecture_flowchart.jpg
-├── ARCHITECTURE_AND_DEFENSE.md # System architecture & interview defense guide
 └── README.md
 ```
 
