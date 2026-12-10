@@ -20,6 +20,7 @@ export async function startGameInRoom(
   totalRounds?: number;
   drawTime?: number;
   wordCount?: number;
+  turnEpoch?: number;
 }> {
   const room = await getRoom(roomId);
   if (!room) {
@@ -99,6 +100,7 @@ export async function startGameInRoom(
     totalRounds,
     drawTime,
     wordCount,
+    turnEpoch: claim.turnEpoch,
   };
 }
 
@@ -111,6 +113,7 @@ export async function advanceTurnInRoom(
   currentDrawerId?: string;
   currentRound?: number;
   totalRounds?: number;
+  turnEpoch?: number;
 }> {
   const roomKey = `room:${roomId}`;
   const data = await redis.hgetall(roomKey);
@@ -126,12 +129,12 @@ export async function advanceTurnInRoom(
 
   if (connectedPlayers.length < 2) {
     console.warn(`⚠️ Fewer than 2 connected players in room ${roomId}. Ending game.`);
-    const committed = await commitNextTurnAtomic(roomId, {
+    const res = await commitNextTurnAtomic(roomId, {
       expectedTurnEpoch,
       nextStatus: "waiting",
       ttlSeconds: ROOM_TTL,
     });
-    return { gameOver: true, stale: !committed };
+    return { gameOver: true, stale: !res.committed, turnEpoch: res.turnEpoch };
   }
 
   let attempts = 0;
@@ -145,16 +148,17 @@ export async function advanceTurnInRoom(
     }
 
     if (currentRound > totalRounds) {
-      const committed = await commitNextTurnAtomic(roomId, {
+      const res = await commitNextTurnAtomic(roomId, {
         expectedTurnEpoch,
         nextStatus: "gameEnd",
         ttlSeconds: ROOM_TTL,
       });
       return {
         gameOver: true,
-        stale: !committed,
+        stale: !res.committed,
         totalRounds,
         currentRound,
+        turnEpoch: res.turnEpoch,
       };
     }
 
@@ -175,16 +179,16 @@ export async function advanceTurnInRoom(
 
   if (!selectedDrawerId) {
     console.warn(`⚠️ No connected drawer found in turnOrder for room ${roomId}. Ending game.`);
-    const committed = await commitNextTurnAtomic(roomId, {
+    const res = await commitNextTurnAtomic(roomId, {
       expectedTurnEpoch,
       nextStatus: "gameEnd",
       ttlSeconds: ROOM_TTL,
     });
-    return { gameOver: true, stale: !committed };
+    return { gameOver: true, stale: !res.committed, turnEpoch: res.turnEpoch };
   }
 
   // Atomically commit the new turn and clear guessed flags
-  const committed = await commitNextTurnAtomic(roomId, {
+  const res = await commitNextTurnAtomic(roomId, {
     expectedTurnEpoch,
     nextStatus: "choosing",
     currentRound,
@@ -193,7 +197,7 @@ export async function advanceTurnInRoom(
     ttlSeconds: ROOM_TTL,
   });
 
-  if (!committed) {
+  if (!res.committed) {
     return { gameOver: false, stale: true };
   }
 
@@ -202,5 +206,6 @@ export async function advanceTurnInRoom(
     currentDrawerId: selectedDrawerId,
     currentRound,
     totalRounds,
+    turnEpoch: res.turnEpoch,
   };
 }

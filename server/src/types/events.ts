@@ -101,6 +101,7 @@ export interface ServerToClientEvents {
   teamScoresUpdate: (payload: { scores: Record<string, number> }) => void;
   roomPaused: (payload: { reason: string }) => void;
   playerListUpdate: (payload: { players: Player[] }) => void;
+  joinError: (payload: { message: string }) => void;
 }
 
 // Data attached to each socket instance

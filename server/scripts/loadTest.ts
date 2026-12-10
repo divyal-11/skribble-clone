@@ -94,8 +94,8 @@ async function runRoom(roomIndex: number): Promise<Socket[]> {
     activeDrawerSocket.emit("draw", {
       roomId,
       type: "line",
-      x: Math.floor(Math.random() * 800),
-      y: Math.floor(Math.random() * 600),
+      x: Number(Math.random().toFixed(4)),
+      y: Number(Math.random().toFixed(4)),
       color: "#000000",
       size: 4,
       sentAt: Date.now(),

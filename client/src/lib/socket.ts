@@ -22,6 +22,7 @@ export const socket: Socket<
   process.env.NEXT_PUBLIC_SERVER_URL || "http://localhost:4000",
   {
     autoConnect: false, // We connect inside React useEffect to prevent SSR connection issues
+    transports: ["websocket", "polling"],
     auth: (cb)=>{
       cb({playerId:getPlayerId()});
     }

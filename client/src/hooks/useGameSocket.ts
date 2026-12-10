@@ -313,17 +313,25 @@ export function useGameSocket() {
       setPlayers(data.players);
     };
 
+    const onJoinError = (data: { message: string }) => {
+      sessionStorage.removeItem("doodl_room");
+      setCurrentRoom(null);
+      showNotification(data.message, "leave");
+    };
+
     socket.on("roomSettingsUpdated", onRoomSettingsUpdated);
     socket.on("teamUpdated", onTeamUpdated);
     socket.on("teamScoresUpdate", onTeamScoresUpdate);
     socket.on("roomPaused", onRoomPaused);
     socket.on("playerListUpdate", onPlayerListUpdate);
+    socket.on("joinError", onJoinError);
 
     return () => {
       socket.off("connect", onConnect);
       socket.off("disconnect", onDisconnect);
       socket.off("joinedRoom", onJoinedRoom);
       socket.off("playerListUpdate", onPlayerListUpdate);
+      socket.off("joinError", onJoinError);
       socket.off("roomSettingsUpdated", onRoomSettingsUpdated);
       socket.off("playerJoined", onPlayerJoined);
       socket.off("playerLeft", onPlayerLeft);

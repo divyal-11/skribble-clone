@@ -6,15 +6,19 @@ import {
   Player,
 } from "../types/events.js";
 import { getRoom, ROOM_TTL } from "./roomService.js";
-import { getRoomPlayers } from "./playerService.js";
+import { getRoomPlayers, removePlayerFromRoom } from "./playerService.js";
 import { advanceTurnInRoom } from "./turnService.js";
 import { clearRoomStrokes } from "./strokeService.js";
 import { maskWord } from "../lib/words.js";
-import { getWordOptionsForRoom, selectWordInRoom } from "./wordService.js";
+import {
+  getSavedWordOptionsForRoom,
+  getWordOptionsForRoom,
+  selectWordInRoom,
+} from "./wordService.js";
 import { getTeamScores } from "./teamService.js";
 import { redis } from "../lib/redis.js";
-import { claimTurnEndAtomic } from "../lib/redisScripts.js";
-
+import { claimRoomPauseAtomic, claimTurnEndAtomic } from "../lib/redisScripts.js";
+import { cancelDeadlines, scheduleDeadline } from "./schedulerService.js";
 
 type AppServer = Server<
   ClientToServerEvents,
@@ -23,73 +27,39 @@ type AppServer = Server<
   SocketData
 >;
 
-interface ActiveTimer {
-  intervalId: NodeJS.Timeout;
-  endsAt: number;
-  duration: number;
-  revealedIndices: number[];
-  hint50Given: boolean;
-  hint75Given: boolean;
-  startScores?: Record<string, number>;
-}
-
-interface ChoiceTimer {
-  timeoutId: NodeJS.Timeout;
-  endsAt: number;
-  drawerId: string;
-}
-
-const activeTimers = new Map<string, ActiveTimer>();
-const activeChoiceTimers = new Map<string, ChoiceTimer>();
-const activeIntermissionTimers = new Map<string, NodeJS.Timeout>();
-
 /**
- * Returns remaining seconds on the clock for a room (0 if not running)
+ * Returns remaining seconds on the clock for a room (always reads authoritative Redis state)
  */
 export async function getRemainingTime(roomId: string): Promise<number> {
-  const timer = activeTimers.get(roomId);
-
-  if (timer) {
-    return Math.max(0, Math.round((timer.endsAt - Date.now()) / 1000));
-  }
-
   const endsAtRaw = await redis.hget(`room:${roomId}`, "roundEndsAt");
   if (!endsAtRaw) return 0;
   return Math.max(0, Math.round((parseInt(endsAtRaw, 10) - Date.now()) / 1000));
 }
 
 /**
- * Stops and clears any running turn timer for a room
+ * Cancels all turn-scoped deadlines for a specific room turnEpoch across all nodes.
  */
-export function stopTurnTimer(roomId: string): void {
-  const timer = activeTimers.get(roomId);
-  if (timer) {
-    clearInterval(timer.intervalId);
-    activeTimers.delete(roomId);
-  }
+export async function cancelTurnDeadlines(roomId: string, turnEpoch: number): Promise<void> {
+  await cancelDeadlines([
+    `choice|${roomId}|${turnEpoch}`,
+    `hint50|${roomId}|${turnEpoch}`,
+    `hint75|${roomId}|${turnEpoch}`,
+    `turnEnd|${roomId}|${turnEpoch}`,
+    `intermission|${roomId}|${turnEpoch}`,
+  ]);
 }
 
 /**
- * Stops and clears any running word choice timer for a room
+ * Schedules a distributed 15-second word choice deadline in Redis ZSET
  */
-export function stopWordChoiceTimer(roomId: string): void {
-  const timer = activeChoiceTimers.get(roomId);
-  if (timer) {
-    clearTimeout(timer.timeoutId);
-    activeChoiceTimers.delete(roomId);
-    console.log(`⏱️ Stopped word choice timer for room ${roomId}`);
-  }
-}
-
-/**
- * Stops and clears any running intermission timer for a room
- */
-export function stopIntermissionTimer(roomId: string): void {
-  const timer = activeIntermissionTimers.get(roomId);
-  if (timer) {
-    clearTimeout(timer);
-    activeIntermissionTimers.delete(roomId);
-  }
+export async function startWordChoiceTimer(
+  roomId: string,
+  turnEpoch: number,
+  durationSeconds: number = 15
+): Promise<void> {
+  const dueAt = Date.now() + durationSeconds * 1000;
+  await scheduleDeadline(`choice|${roomId}|${turnEpoch}`, dueAt);
+  console.log(`⏱️ Word choice timer scheduled in Redis ZSET (${roomId}, epoch=${turnEpoch}, ${durationSeconds}s)`);
 }
 
 /**
@@ -104,37 +74,39 @@ export async function executeWordSelection(
 ): Promise<boolean> {
   const cleanRoomId = roomId.trim().toUpperCase();
   const result = await selectWordInRoom(cleanRoomId, drawerId, word);
-  if (!result.success || !result.maskedWord || !result.word || !result.roundEndsAt || !result.duration) {
+  if (
+    !result.success ||
+    !result.maskedWord ||
+    !result.word ||
+    !result.roundEndsAt ||
+    !result.duration ||
+    result.turnEpoch === undefined
+  ) {
     console.warn(`⚠️ Word selection failed: ${result.error}`);
     return false;
   }
 
-  stopWordChoiceTimer(cleanRoomId);
+  await cancelDeadlines([`choice|${cleanRoomId}|${result.turnEpoch}`]);
 
   const duration = result.duration;
   const roundEndsAt = result.roundEndsAt;
+  const turnEpoch = result.turnEpoch;
 
-  const roomSockets = await io.in(cleanRoomId).fetchSockets();
-  const drawerSocket = roomSockets.find((s) => s.data.playerId === drawerId);
-
-  // Broadcast masked word to all players in the room
-  io.to(cleanRoomId).emit("wordChosen", {
+  // O(1) cross-node delivery via private player:{playerId} rooms (no fetchSockets scan)
+  io.to(cleanRoomId).except(`player:${drawerId}`).emit("wordChosen", {
     maskedWord: result.maskedWord,
     drawerId,
     roundEndsAt,
     duration,
   });
 
-  // Privately send the unmasked secret word to the drawer
-  if (drawerSocket) {
-    drawerSocket.emit("wordChosen", {
-      word: result.word,
-      maskedWord: result.maskedWord,
-      drawerId,
-      roundEndsAt,
-      duration,
-    });
-  }
+  io.to(`player:${drawerId}`).emit("wordChosen", {
+    word: result.word,
+    maskedWord: result.maskedWord,
+    drawerId,
+    roundEndsAt,
+    duration,
+  });
 
   const players = await getRoomPlayers(cleanRoomId);
   const drawer = players.find((p) => p.id === drawerId);
@@ -150,58 +122,29 @@ export async function executeWordSelection(
     });
   }
 
-  await startTurnTimer(io, cleanRoomId, duration);
+  // Schedule distributed turn-end + progressive hint deadlines in Redis ZSET
+  const room = await getRoom(cleanRoomId);
+  const hintsCount = room?.hints ?? 2;
+  const now = Date.now();
+  await scheduleDeadline(`turnEnd|${cleanRoomId}|${turnEpoch}`, roundEndsAt);
+
+  if (hintsCount >= 1 && duration > 10) {
+    await scheduleDeadline(
+      `hint50|${cleanRoomId}|${turnEpoch}`,
+      now + Math.round(duration * 0.5) * 1000
+    );
+  }
+  if (hintsCount >= 2 && duration > 20) {
+    await scheduleDeadline(
+      `hint75|${cleanRoomId}|${turnEpoch}`,
+      now + Math.round(duration * 0.75) * 1000
+    );
+  }
 
   console.log(
     `📢 Word choice completed in room ${cleanRoomId} (${isAutoPick ? "AUTO" : "MANUAL"}: "${result.word}", duration: ${duration}s)`
   );
   return true;
-}
-
-/**
- * Starts a 15-second server-authoritative timer for the drawer to pick a word
- */
-export function startWordChoiceTimer(
-  io: AppServer,
-  roomId: string,
-  drawerId: string,
-  durationSeconds: number = 15
-): void {
-  stopWordChoiceTimer(roomId);
-  const endsAt = Date.now() + durationSeconds * 1000;
-
-  const timeoutId = setTimeout(async () => {
-    activeChoiceTimers.delete(roomId);
-
-    const room = await getRoom(roomId);
-    if (!room || room.status !== "choosing") return;
-
-    // Check if drawer is still connected
-    const players = await getRoomPlayers(roomId);
-    const drawer = players.find((p) => p.id === drawerId);
-
-    if (!drawer || !drawer.connected) {
-      console.log(
-        `⏱️ Word choice timer expired, but drawer ${drawerId} is disconnected/absent. Advancing turn.`
-      );
-      await transitionToNextTurn(io, roomId);
-      return;
-    }
-
-    const wordOptions = await getWordOptionsForRoom(roomId, room.wordCount || 3);
-    const pickedWord =
-      wordOptions[Math.floor(Math.random() * wordOptions.length)] || "star";
-
-    console.log(
-      `⏱️ Word choice deadline passed in room ${roomId}. Auto-selecting "${pickedWord}" for ${drawer.name}`
-    );
-    await executeWordSelection(io, roomId, drawerId, pickedWord, true);
-  }, durationSeconds * 1000);
-
-  activeChoiceTimers.set(roomId, { timeoutId, endsAt, drawerId });
-  console.log(
-    `⏱️ Word choice timer started for drawer ${drawerId} in room ${roomId}: ${durationSeconds}s`
-  );
 }
 
 /**
@@ -212,22 +155,12 @@ export async function pauseRoomDueToInsufficientPlayers(
   roomId: string,
   reason: string = "Not enough players to continue"
 ): Promise<void> {
-  const roomKey = `room:${roomId}`;
-  const room = await getRoom(roomId);
-  if (!room || room.status === "waiting") return;
+  const claim = await claimRoomPauseAtomic(roomId, ROOM_TTL);
+  if (!claim.claimed) return;
 
   console.log(`⏸️ Room ${roomId} paused: ${reason}`);
 
-  stopTurnTimer(roomId);
-  stopWordChoiceTimer(roomId);
-  stopIntermissionTimer(roomId);
-
-  await redis.hset(roomKey, {
-    status: "waiting",
-    currentDrawerId: "",
-    currentWord: "",
-  });
-  await redis.hincrby(roomKey, "turnEpoch", 1);
+  await cancelTurnDeadlines(roomId, claim.prevTurnEpoch);
 
   await clearRoomStrokes(roomId);
   io.to(roomId).emit("drawData", { type: "clear", x: 0, y: 0 });
@@ -240,121 +173,64 @@ export async function pauseRoomDueToInsufficientPlayers(
     type: "system",
   });
 
+  const room = await getRoom(roomId);
   const players = await getRoomPlayers(roomId);
   io.to(roomId).emit("joinedRoom", {
     roomId,
     players,
     status: "waiting",
-    hostId: room.hostId,
+    hostId: room?.hostId || players[0]?.id || "",
   });
 }
 
-
-
 /**
- * Picks a random unrevealed letter and broadcasts the updated hint to guessers
+ * Picks a random unrevealed letter (persisted in Redis) and emits updated mask excluding drawer
  */
 async function revealRandomHint(
   io: AppServer,
   roomId: string,
-  timer: ActiveTimer
+  expectedEpoch: number
 ): Promise<void> {
   const room = await getRoom(roomId);
-  if (!room || !room.currentWord || room.status !== "drawing") return;
+  if (
+    !room ||
+    !room.currentWord ||
+    room.status !== "drawing" ||
+    room.turnEpoch !== expectedEpoch
+  ) {
+    return;
+  }
 
   const word = room.currentWord;
-  const unrevealedIndices: number[] = [];
+  const revealedKey = `room:${roomId}:revealed`;
+  const revealedRaw = await redis.smembers(revealedKey);
+  const revealedIndices = revealedRaw.map((v) => parseInt(v, 10)).filter((n) => !Number.isNaN(n));
 
+  const unrevealedIndices: number[] = [];
   for (let i = 0; i < word.length; i++) {
     const char = word[i];
-    if (char !== " " && char !== "-" && !timer.revealedIndices.includes(i)) {
+    if (char !== " " && char !== "-" && !revealedIndices.includes(i)) {
       unrevealedIndices.push(i);
     }
   }
 
   if (unrevealedIndices.length <= 1) return; // Leave at least 1 letter to guess
 
-  const randomIndex = unrevealedIndices[Math.floor(Math.random() * unrevealedIndices.length)];
-  timer.revealedIndices.push(randomIndex);
+  const randomIndex =
+    unrevealedIndices[Math.floor(Math.random() * unrevealedIndices.length)];
+  revealedIndices.push(randomIndex);
 
-  const maskedWord = maskWord(word, timer.revealedIndices);
-  const roomSockets = await io.in(roomId).fetchSockets();
+  await redis.sadd(revealedKey, randomIndex.toString());
+  await redis.expire(revealedKey, ROOM_TTL);
 
-  roomSockets.forEach((s) => {
-    if (s.data.playerId !== room.currentDrawerId) {
-      s.emit("hintRevealed", { maskedWord });
-    }
-  });
+  const maskedWord = maskWord(word, revealedIndices);
+  if (room.currentDrawerId) {
+    io.to(roomId).except(`player:${room.currentDrawerId}`).emit("hintRevealed", { maskedWord });
+  } else {
+    io.to(roomId).emit("hintRevealed", { maskedWord });
+  }
 
   console.log(`💡 Random hint revealed in ${roomId}: "${maskedWord}"`);
-}
-
-/**
- * Checks elapsed turn time and triggers hints at 50% and 75% thresholds
- */
-function checkProgressiveHints(
-  io: AppServer,
-  roomId: string,
-  timer: ActiveTimer,
-  remaining: number
-): void {
-  const elapsed = (timer.duration - remaining) / timer.duration;
-
-  if (elapsed >= 0.5 && !timer.hint50Given && remaining > 5) {
-    timer.hint50Given = true;
-    revealRandomHint(io, roomId, timer);
-  } else if (elapsed >= 0.75 && !timer.hint75Given && remaining > 5) {
-    timer.hint75Given = true;
-    revealRandomHint(io, roomId, timer);
-  }
-}
-
-/**
- * Starts the round countdown timer (ticks every sec, monitors hints)
- */
-export async function startTurnTimer(
-  io: AppServer,
-  roomId: string,
-  durationSeconds: number = 80
-): Promise<void> {
-  stopTurnTimer(roomId);
-  const endsAt = Date.now() + durationSeconds * 1000;
-
-  const currentPlayers = await getRoomPlayers(roomId);
-  const startScores: Record<string, number> = {};
-  currentPlayers.forEach((p) => {
-    startScores[p.id] = p.score;
-  });
-
-  const intervalId = setInterval(async () => {
-    const timer = activeTimers.get(roomId);
-    if (!timer) return;
-
-    const room = await getRoom(roomId);
-    if (!room || room.status !== "drawing") {
-      stopTurnTimer(roomId);
-      return;
-    }
-
-    const remaining = Math.max(0, Math.round((endsAt - Date.now()) / 1000));
-    checkProgressiveHints(io, roomId, timer, remaining);
-
-    if (remaining <= 0) {
-      await handleTurnEnd(io, roomId);
-    }
-  }, 1000);
-
-  activeTimers.set(roomId, {
-    intervalId,
-    endsAt,
-    duration: durationSeconds,
-    revealedIndices: [],
-    hint50Given: false,
-    hint75Given: false,
-    startScores,
-  });
-
-  console.log(`⏱️ Turn timer started for room ${roomId}: ${durationSeconds}s`);
 }
 
 /**
@@ -385,10 +261,11 @@ async function transitionToNextTurn(
   if (nextTurn.gameOver) {
     const finalPlayers = await getRoomPlayers(roomId);
     const finalScores: Record<string, number> = {};
-    finalPlayers.forEach((p) => { finalScores[p.id] = p.score; });
+    finalPlayers.forEach((p) => {
+      finalScores[p.id] = p.score;
+    });
     const teamScores = await getTeamScores(roomId);
 
-    // Group players by team sorted descending by individual score
     const playersByTeam: Record<string, Player[]> = {};
     finalPlayers.forEach((p) => {
       const key = p.teamId || "unassigned";
@@ -407,7 +284,7 @@ async function transitionToNextTurn(
   const players = await getRoomPlayers(roomId);
   const nextDrawer = players.find((p) => p.id === nextTurn.currentDrawerId);
 
-  if (nextDrawer && nextDrawer.connected) {
+  if (nextDrawer && nextDrawer.connected && nextTurn.turnEpoch !== undefined) {
     io.to(roomId).emit("choosingWord", {
       drawerId: nextDrawer.id,
       drawerName: nextDrawer.name,
@@ -415,12 +292,12 @@ async function transitionToNextTurn(
 
     const room = await getRoom(roomId);
     const wordOptions = await getWordOptionsForRoom(roomId, room?.wordCount || 3);
-    const roomSockets = await io.in(roomId).fetchSockets();
-    const drawerSocket = roomSockets.find((s) => s.data.playerId === nextTurn.currentDrawerId);
-    drawerSocket?.emit("chooseWord", { options: wordOptions });
 
-    // Start 15-second server-authoritative word choice timer
-    startWordChoiceTimer(io, roomId, nextDrawer.id, 15);
+    // Schedule deadline BEFORE sending chooseWord so fast client replies cancel cleanly
+    await startWordChoiceTimer(roomId, nextTurn.turnEpoch, 15);
+
+    // O(1) targeted emit via player:{drawerId} room
+    io.to(`player:${nextDrawer.id}`).emit("chooseWord", { options: wordOptions });
 
     console.log(
       `🎨 Next turn in ${roomId}: ${nextDrawer.name} (Round ${nextTurn.currentRound}/${nextTurn.totalRounds})`
@@ -433,14 +310,14 @@ async function transitionToNextTurn(
     if (connected.length < 2) {
       await pauseRoomDueToInsufficientPlayers(io, roomId);
     } else {
-      await transitionToNextTurn(io, roomId);
+      await transitionToNextTurn(io, roomId, nextTurn.turnEpoch);
     }
   }
 }
 
 /**
  * Atomically claims turn wrap-up (preventing double turn-end races),
- * clears strokes, broadcasts scores, and schedules 5s intermission.
+ * clears strokes, broadcasts scores, and schedules 5s intermission in Redis ZSET.
  */
 export async function handleTurnEnd(
   io: AppServer,
@@ -460,15 +337,10 @@ export async function handleTurnEnd(
     return;
   }
 
-  const timer = activeTimers.get(roomId);
-  const startScores = timer?.startScores || {};
-  stopTurnTimer(roomId);
-  stopWordChoiceTimer(roomId);
-  stopIntermissionTimer(roomId);
+  await cancelTurnDeadlines(roomId, claim.turnEpoch);
+  await redis.del(`room:${roomId}:wordOptions`, `room:${roomId}:revealed`);
 
   const players = await getRoomPlayers(roomId);
-
-  // Read recorded turn deltas from Redis
   const rawDeltas = await redis.hgetall(`room:${roomId}:turnDeltas`);
   const scoreDeltas: Record<string, number> = {};
   for (const [pId, val] of Object.entries(rawDeltas || {})) {
@@ -479,12 +351,6 @@ export async function handleTurnEnd(
   const scores: Record<string, number> = {};
   players.forEach((p) => {
     scores[p.id] = p.score;
-    if (!scoreDeltas[p.id]) {
-      const delta = p.score - (startScores[p.id] ?? p.score);
-      if (delta > 0) {
-        scoreDeltas[p.id] = delta;
-      }
-    }
   });
 
   const revealedWord = claim.currentWord;
@@ -522,19 +388,124 @@ export async function handleTurnEnd(
   await clearRoomStrokes(roomId);
   io.to(roomId).emit("drawData", { type: "clear", x: 0, y: 0 });
 
-  // 5s scorecard intermission before next turn/round
-  const intermissionId = setTimeout(() => {
-    activeIntermissionTimers.delete(roomId);
-    void transitionToNextTurn(io, roomId, claim.turnEpoch);
-  }, 5000);
-  activeIntermissionTimers.set(roomId, intermissionId);
+  // 5s scorecard intermission scheduled in Redis ZSET
+  await scheduleDeadline(`intermission|${roomId}|${claim.turnEpoch}`, Date.now() + 5000);
 }
 
 /**
- * Returns the timestamp when the current turn ends (or null if not running)
+ * Handles a 15-second word choice timeout popped from the distributed ZSET scheduler
  */
-export function getRoundEndsAt(roomId: string): number | null {
-  const timer = activeTimers.get(roomId);
-  return timer ? timer.endsAt : null;
+async function handleWordChoiceTimeout(
+  io: AppServer,
+  roomId: string,
+  expectedEpoch: number
+): Promise<void> {
+  const room = await getRoom(roomId);
+  if (!room || room.status !== "choosing" || room.turnEpoch !== expectedEpoch) return;
+
+  const drawerId = room.currentDrawerId;
+  if (!drawerId) return;
+
+  const players = await getRoomPlayers(roomId);
+  const drawer = players.find((p) => p.id === drawerId);
+
+  if (!drawer || !drawer.connected) {
+    console.log(
+      `⏱️ Word choice timer expired, but drawer ${drawerId} is disconnected/absent. Advancing turn.`
+    );
+    await transitionToNextTurn(io, roomId, expectedEpoch);
+    return;
+  }
+
+  const savedOptions = await getSavedWordOptionsForRoom(roomId);
+  const wordOptions =
+    savedOptions.length > 0
+      ? savedOptions
+      : await getWordOptionsForRoom(roomId, room.wordCount || 3);
+  const pickedWord =
+    wordOptions[Math.floor(Math.random() * wordOptions.length)] || "star";
+
+  console.log(
+    `⏱️ Word choice deadline passed in room ${roomId}. Auto-selecting "${pickedWord}" for ${drawer.name}`
+  );
+  await executeWordSelection(io, roomId, drawerId, pickedWord, true);
 }
 
+/**
+ * Handles an expired 20-second disconnect grace timer popped from Redis ZSET
+ */
+async function handleGraceDeadlineExpired(
+  io: AppServer,
+  roomId: string,
+  playerId: string
+): Promise<void> {
+  const players = await getRoomPlayers(roomId);
+  const target = players.find((p) => p.id === playerId);
+  if (!target || target.connected) {
+    // Player already reconnected or already removed
+    return;
+  }
+
+  console.log(`⌛ Grace period expired for ${playerId} in ${roomId}`);
+  const currentRoom = await getRoom(roomId);
+  const { newHostId } = await removePlayerFromRoom(roomId, playerId);
+  io.to(roomId).emit("playerLeft", { playerId, newHostId });
+
+  const currentPlayers = await getRoomPlayers(roomId);
+  const currentConnected = currentPlayers.filter((p) => p.connected);
+
+  if (currentConnected.length < 2) {
+    await pauseRoomDueToInsufficientPlayers(
+      io,
+      roomId,
+      "Not enough connected players"
+    );
+    return;
+  }
+
+  if (currentRoom && playerId === currentRoom.currentDrawerId) {
+    if (currentRoom.status === "choosing") {
+      await handleTurnEnd(io, roomId, "Drawer disconnected!", {
+        allowChoosing: true,
+      });
+    } else if (currentRoom.status === "drawing") {
+      await handleTurnEnd(io, roomId, "Drawer disconnected!");
+    }
+  }
+}
+
+/**
+ * Central dispatcher called by the Redis ZSET scheduler whenever any deadline expires
+ */
+export async function processScheduledDeadline(io: AppServer, jobKey: string): Promise<void> {
+  const parts = jobKey.split("|");
+  const kind = parts[0];
+  const roomId = parts[1];
+  const arg = parts[2];
+
+  if (!kind || !roomId || arg === undefined) return;
+
+  switch (kind) {
+    case "choice":
+      await handleWordChoiceTimeout(io, roomId, parseInt(arg, 10));
+      break;
+    case "hint50":
+    case "hint75":
+      await revealRandomHint(io, roomId, parseInt(arg, 10));
+      break;
+    case "turnEnd": {
+      const expectedEpoch = parseInt(arg, 10);
+      const room = await getRoom(roomId);
+      if (room && room.status === "drawing" && room.turnEpoch === expectedEpoch) {
+        await handleTurnEnd(io, roomId);
+      }
+      break;
+    }
+    case "intermission":
+      await transitionToNextTurn(io, roomId, parseInt(arg, 10));
+      break;
+    case "grace":
+      await handleGraceDeadlineExpired(io, roomId, arg);
+      break;
+  }
+}

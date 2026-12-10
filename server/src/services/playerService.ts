@@ -1,5 +1,5 @@
 import { redis } from "../lib/redis.js";
-import { patchPlayerFieldAtomic } from "../lib/redisScripts.js";
+import { joinPlayerAtomic, patchPlayerFieldAtomic } from "../lib/redisScripts.js";
 import { Player } from "../types/events.js";
 import { getRoom, RoomMeta, ROOM_TTL } from "./roomService.js";
 
@@ -35,7 +35,10 @@ export async function addPlayerToRoom(
   roomId: string,
   player: Player,
   initialLanguage?: string
-): Promise<{ room: RoomMeta; players: Player[]; isReconnect: boolean }> {
+): Promise<
+  | { full: true; maxPlayers: number }
+  | { full: false; room: RoomMeta; players: Player[]; isReconnect: boolean }
+> {
   const roomKey = `room:${roomId}`;
   const playersKey = `room:${roomId}:players`;
   const scoresKey = `room:${roomId}:scores`;
@@ -57,6 +60,7 @@ export async function addPlayerToRoom(
       gameMode: "Normal",
       teamCount: 2,
       maxPlayers: 8,
+      turnEpoch: 0,
     };
     await redis.hset(roomKey, {
       hostId: newRoom.hostId,
@@ -76,9 +80,8 @@ export async function addPlayerToRoom(
     room = newRoom;
   }
 
-  // Check if player already exists in the room (reconnection)
+  // Check if player already exists in the room (reconnection preserves profile fields)
   const existingPlayerRaw = await redis.hget(playersKey, player.id);
-  let isReconnect = false;
   let profilePlayer: Player = {
     ...player,
     score: 0,
@@ -86,7 +89,6 @@ export async function addPlayerToRoom(
   };
 
   if (existingPlayerRaw) {
-    isReconnect = true;
     const existing = JSON.parse(existingPlayerRaw) as Player;
     profilePlayer = {
       ...existing,
@@ -103,23 +105,31 @@ export async function addPlayerToRoom(
     profilePlayer.teamId = "blue";
   }
 
-  const writePipeline = redis.pipeline();
-  writePipeline.hset(playersKey, player.id, JSON.stringify(profilePlayer));
-  writePipeline.expire(roomKey, ROOM_TTL);
-  writePipeline.expire(playersKey, ROOM_TTL);
-  writePipeline.expire(scoresKey, ROOM_TTL);
-  writePipeline.expire(guessedKey, ROOM_TTL);
-  await writePipeline.exec();
+  // Atomically enforce room.maxPlayers for brand-new joins (reconnects always allowed)
+  const joinRes = await joinPlayerAtomic(
+    roomId,
+    player.id,
+    JSON.stringify(profilePlayer),
+    ROOM_TTL
+  );
+  if (joinRes.status === "FULL") {
+    return { full: true, maxPlayers: joinRes.maxPlayers };
+  }
+
+  const ttlPipeline = redis.pipeline();
+  ttlPipeline.expire(scoresKey, ROOM_TTL);
+  ttlPipeline.expire(guessedKey, ROOM_TTL);
+  await ttlPipeline.exec();
 
   const players = await getRoomPlayers(roomId);
-  if (isReconnect) {
+  if (joinRes.isReconnect) {
     const reconnected = players.find((p) => p.id === player.id);
     console.log(
       `🔄 Preserved existing score (${reconnected?.score ?? 0} pts) for reconnecting player ${player.id}`
     );
   }
 
-  return { room, players, isReconnect };
+  return { full: false, room, players, isReconnect: joinRes.isReconnect };
 }
 
 export async function setPlayerConnectionStatus(
@@ -148,11 +158,13 @@ export async function removePlayerFromRoom(
   const playersKey = `room:${roomId}:players`;
   const scoresKey = `room:${roomId}:scores`;
   const guessedKey = `room:${roomId}:guessed`;
+  const socketsKey = `room:${roomId}:sockets`;
 
   const delPipeline = redis.pipeline();
   delPipeline.hdel(playersKey, playerId);
   delPipeline.hdel(scoresKey, playerId);
   delPipeline.srem(guessedKey, playerId);
+  delPipeline.hdel(socketsKey, playerId);
   await delPipeline.exec();
 
   const remainingPlayers = await getRoomPlayers(roomId);
@@ -163,9 +175,12 @@ export async function removePlayerFromRoom(
       playersKey,
       scoresKey,
       guessedKey,
+      socketsKey,
       `room:${roomId}:turnDeltas`,
       `room:${roomId}:strokes`,
-      `room:${roomId}:wordpack`
+      `room:${roomId}:wordpack`,
+      `room:${roomId}:wordOptions`,
+      `room:${roomId}:revealed`
     );
     return { remainingPlayers: [] };
   }

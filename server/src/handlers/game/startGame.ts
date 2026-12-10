@@ -8,13 +8,9 @@ import { startGameInRoom } from "../../services/turnService.js";
 import { getRoomPlayers } from "../../services/playerService.js";
 import { getWordOptionsForRoom } from "../../services/wordService.js";
 import { autoBalanceTeams, getTeamScores } from "../../services/teamService.js";
-import {
-  startWordChoiceTimer,
-  stopIntermissionTimer,
-  stopTurnTimer,
-  stopWordChoiceTimer,
-} from "../../services/timeServices.js";
+import { cancelTurnDeadlines, startWordChoiceTimer } from "../../services/timeServices.js";
 import { getRoom } from "../../services/roomService.js";
+import { startGamePayloadSchema } from "../../lib/schemas.js";
 
 type AppServer = Server<
   ClientToServerEvents,
@@ -32,19 +28,29 @@ type AppSocket = Socket<
 export function handleStartGame(io: AppServer, socket: AppSocket) {
   const playerId = socket.data.playerId;
 
-  socket.on("startGame", async ({ roomId, settings }) => {
-    const cleanRoomId = roomId.trim().toUpperCase();
+  socket.on("startGame", async (rawPayload) => {
+    const parsed = startGamePayloadSchema.safeParse(rawPayload);
+    if (!parsed.success) return;
+
+    const cleanRoomId = parsed.data.roomId.toUpperCase();
+    const settings = parsed.data.settings;
     console.log(`🎮 Start Game requested for room ${cleanRoomId} by ${playerId}`);
 
+    const previousRoom = await getRoom(cleanRoomId);
     const result = await startGameInRoom(cleanRoomId, playerId, settings);
-    if (!result.success || !result.turnOrder || !result.currentDrawerId) {
+    if (
+      !result.success ||
+      !result.turnOrder ||
+      !result.currentDrawerId ||
+      result.turnEpoch === undefined
+    ) {
       console.warn(`⚠️ Cannot start game in room ${cleanRoomId}: ${result.error}`);
       return;
     }
 
-    stopTurnTimer(cleanRoomId);
-    stopWordChoiceTimer(cleanRoomId);
-    stopIntermissionTimer(cleanRoomId);
+    if (previousRoom?.turnEpoch !== undefined) {
+      await cancelTurnDeadlines(cleanRoomId, previousRoom.turnEpoch);
+    }
 
     const players = await getRoomPlayers(cleanRoomId);
 
@@ -59,7 +65,6 @@ export function handleStartGame(io: AppServer, socket: AppSocket) {
     const isTeamMode = (settings?.gameMode || room?.gameMode) === "Team";
     const teamCount = settings?.teamCount || room?.teamCount || 2;
 
-    // If Team mode, ensure all players are assigned to active teams
     if (isTeamMode) {
       const balanced = await autoBalanceTeams(cleanRoomId, teamCount);
       balanced.forEach((p) => {
@@ -73,7 +78,6 @@ export function handleStartGame(io: AppServer, socket: AppSocket) {
 
     const drawer = players.find((p) => p.id === result.currentDrawerId);
 
-    // Broadcast game start to room
     io.to(cleanRoomId).emit("gameStarted", {
       turnOrder: result.turnOrder,
       totalRounds: result.totalRounds || 3,
@@ -86,22 +90,18 @@ export function handleStartGame(io: AppServer, socket: AppSocket) {
         drawerName: drawer.name,
       });
 
-      // Start 15-second server-authoritative word choice timer
-      startWordChoiceTimer(io, cleanRoomId, drawer.id, 15);
-    }
+      const wordOptions = await getWordOptionsForRoom(
+        cleanRoomId,
+        result.wordCount || 3
+      );
 
-    // Dynamic word options from custom wordpack / count
-    const wordOptions = await getWordOptionsForRoom(
-      cleanRoomId,
-      result.wordCount || 3
-    );
-    const roomSockets = await io.in(cleanRoomId).fetchSockets();
-    const drawerSocket = roomSockets.find(
-      (s) => s.data.playerId === result.currentDrawerId
-    );
+      // Schedule deadline BEFORE sending chooseWord so fast client replies cancel cleanly
+      await startWordChoiceTimer(cleanRoomId, result.turnEpoch, 15);
 
-    if (drawerSocket) {
-      drawerSocket.emit("chooseWord", { options: wordOptions });
+      // O(1) targeted emit via private player:{playerId} room
+      io.to(`player:${result.currentDrawerId}`).emit("chooseWord", {
+        options: wordOptions,
+      });
     }
   });
 }

@@ -5,6 +5,7 @@ import {
   SocketData,
 } from "../../types/events.js";
 import { executeWordSelection } from "../../services/timeServices.js";
+import { wordSelectPayloadSchema } from "../../lib/schemas.js";
 
 type AppSocket = Socket<
   ClientToServerEvents,
@@ -23,10 +24,13 @@ type AppServer = Server<
 export function handleWordSelect(io: AppServer, socket: AppSocket) {
   const playerId = socket.data.playerId;
 
-  socket.on("wordSelect", async ({ roomId, word }) => {
-    const cleanRoomId = roomId.trim().toUpperCase();
+  socket.on("wordSelect", async (rawPayload) => {
+    const parsed = wordSelectPayloadSchema.safeParse(rawPayload);
+    if (!parsed.success) return;
+
+    const cleanRoomId = parsed.data.roomId.toUpperCase();
+    const word = parsed.data.word;
     console.log(`🎨 Word selected in room ${cleanRoomId}: "${word}" by ${playerId}`);
     await executeWordSelection(io, cleanRoomId, playerId, word, false);
   });
 }
-

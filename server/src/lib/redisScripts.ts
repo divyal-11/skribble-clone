@@ -71,14 +71,16 @@ return { "OK", tostring(newGuesserScore), tostring(newDrawerScore) }
 /**
  * Atomic Lua script: transitions a room from "choosing" -> "drawing" when the drawer
  * selects a word (prevents races between manual wordSelect and auto-pick timeout),
- * and resets per-turn score deltas atomically.
+ * verifies the word was actually offered in wordOptionsKey, and resets turn state.
  *
- * KEYS: [roomKey, deltasKey]
+ * KEYS: [roomKey, deltasKey, wordOptionsKey, revealedKey]
  * ARGV: [drawerId, cleanWord, roundEndsAt, ttlSeconds]
  */
 const CLAIM_WORD_SELECTION_LUA = `
 local roomKey = KEYS[1]
 local deltasKey = KEYS[2]
+local wordOptionsKey = KEYS[3]
+local revealedKey = KEYS[4]
 local drawerId = ARGV[1]
 local cleanWord = ARGV[2]
 local roundEndsAt = ARGV[3]
@@ -98,7 +100,15 @@ if status ~= "choosing" then
   return { "NOT_CHOOSING", status or "" }
 end
 
-redis.call("DEL", deltasKey)
+-- Enforce anti-cheat: word must be one of the offered choices when options exist
+if redis.call("EXISTS", wordOptionsKey) == 1 then
+  if redis.call("SISMEMBER", wordOptionsKey, cleanWord) == 0 then
+    return { "INVALID_WORD" }
+  end
+end
+
+redis.call("DEL", deltasKey, wordOptionsKey, revealedKey)
+local turnEpoch = redis.call("HGET", roomKey, "turnEpoch") or "0"
 redis.call("HSET", roomKey,
   "status", "drawing",
   "currentWord", cleanWord,
@@ -106,7 +116,7 @@ redis.call("HSET", roomKey,
 )
 redis.call("EXPIRE", roomKey, ttl)
 
-return { "OK" }
+return { "OK", turnEpoch }
 `;
 
 /**
@@ -214,8 +224,11 @@ export async function recordCorrectGuessAtomic(
 }
 
 export type WordSelectionClaimResult =
-  | { status: "OK" }
-  | { status: "ROOM_NOT_FOUND" | "NOT_DRAWER" | "NOT_CHOOSING"; currentStatus?: string };
+  | { status: "OK"; turnEpoch: number }
+  | {
+      status: "ROOM_NOT_FOUND" | "NOT_DRAWER" | "NOT_CHOOSING" | "INVALID_WORD";
+      currentStatus?: string;
+    };
 
 export async function claimWordSelectionAtomic(
   roomId: string,
@@ -226,9 +239,11 @@ export async function claimWordSelectionAtomic(
 ): Promise<WordSelectionClaimResult> {
   const res = (await redis.eval(
     CLAIM_WORD_SELECTION_LUA,
-    2,
+    4,
     `room:${roomId}`,
     `room:${roomId}:turnDeltas`,
+    `room:${roomId}:wordOptions`,
+    `room:${roomId}:revealed`,
     drawerId,
     cleanWord,
     roundEndsAt.toString(),
@@ -236,7 +251,7 @@ export async function claimWordSelectionAtomic(
   )) as string[];
 
   if (res[0] === "OK") {
-    return { status: "OK" };
+    return { status: "OK", turnEpoch: parseInt(res[1] || "0", 10) };
   }
   return {
     status: res[0] as Exclude<WordSelectionClaimResult["status"], "OK">,
@@ -349,10 +364,10 @@ redis.call("HSET", roomKey,
   "currentDrawerId", ARGV[11],
   "currentWord", ""
 )
-redis.call("HINCRBY", roomKey, "turnEpoch", 1)
+local newEpoch = redis.call("HINCRBY", roomKey, "turnEpoch", 1)
 redis.call("EXPIRE", roomKey, ttl)
 
-return { "OK" }
+return { "OK", tostring(newEpoch) }
 `;
 
 /**
@@ -403,14 +418,14 @@ else
   redis.call("HSET", roomKey, "status", nextStatus, "currentWord", "")
 end
 
-redis.call("HINCRBY", roomKey, "turnEpoch", 1)
+local newEpoch = redis.call("HINCRBY", roomKey, "turnEpoch", 1)
 redis.call("EXPIRE", roomKey, ttl)
 
-return { "OK" }
+return { "OK", tostring(newEpoch) }
 `;
 
 export type GameStartClaimResult =
-  | { status: "OK" }
+  | { status: "OK"; turnEpoch: number }
   | { status: "ROOM_NOT_FOUND" | "NOT_HOST" | "ALREADY_STARTED"; currentStatus?: string };
 
 export async function claimGameStartAtomic(
@@ -452,7 +467,7 @@ export async function claimGameStartAtomic(
   )) as string[];
 
   if (res[0] === "OK") {
-    return { status: "OK" };
+    return { status: "OK", turnEpoch: parseInt(res[1] || "1", 10) };
   }
   return {
     status: res[0] as Exclude<GameStartClaimResult["status"], "OK">,
@@ -470,7 +485,7 @@ export async function commitNextTurnAtomic(
     currentDrawerId?: string;
     ttlSeconds: number;
   }
-): Promise<boolean> {
+): Promise<{ committed: boolean; turnEpoch: number }> {
   const res = (await redis.eval(
     COMMIT_NEXT_TURN_LUA,
     2,
@@ -484,5 +499,269 @@ export async function commitNextTurnAtomic(
     params.ttlSeconds.toString()
   )) as string[];
 
-  return res[0] === "OK";
+  return {
+    committed: res[0] === "OK",
+    turnEpoch: parseInt(res[1] || "0", 10),
+  };
+}
+
+/**
+ * Atomic Lua script: adds a player to room:{roomId}:players while enforcing maxPlayers
+ * for new players (reconnects are always allowed even if the room is full).
+ *
+ * KEYS: [roomKey, playersKey]
+ * ARGV: [playerId, profileJson, ttlSeconds]
+ */
+const JOIN_PLAYER_ATOMIC_LUA = `
+local roomKey = KEYS[1]
+local playersKey = KEYS[2]
+local playerId = ARGV[1]
+local profileJson = ARGV[2]
+local ttl = tonumber(ARGV[3]) or 7200
+
+local isExisting = redis.call("HEXISTS", playersKey, playerId)
+if isExisting == 0 then
+  local maxPlayers = tonumber(redis.call("HGET", roomKey, "maxPlayers")) or 8
+  local currentCount = redis.call("HLEN", playersKey)
+  if currentCount >= maxPlayers then
+    return { "FULL", tostring(maxPlayers) }
+  end
+end
+
+redis.call("HSET", playersKey, playerId, profileJson)
+redis.call("EXPIRE", roomKey, ttl)
+redis.call("EXPIRE", playersKey, ttl)
+
+return { "OK", tostring(isExisting) }
+`;
+
+/**
+ * Atomic Lua script: validates drawer + 'drawing' state, checks stroke cap,
+ * appends stroke JSON, and refreshes TTL in 1 roundtrip.
+ *
+ * KEYS: [roomKey, strokesKey]
+ * ARGV: [playerId, strokeJson, maxStrokes, ttlSeconds]
+ */
+const APPEND_STROKE_ATOMIC_LUA = `
+local roomKey = KEYS[1]
+local strokesKey = KEYS[2]
+local playerId = ARGV[1]
+local strokeJson = ARGV[2]
+local maxStrokes = tonumber(ARGV[3]) or 5000
+local ttl = tonumber(ARGV[4]) or 7200
+
+local status = redis.call("HGET", roomKey, "status")
+if status ~= "drawing" then
+  return { "INVALID_STATUS" }
+end
+
+local drawerId = redis.call("HGET", roomKey, "currentDrawerId") or ""
+if drawerId ~= playerId then
+  return { "NOT_DRAWER" }
+end
+
+local count = redis.call("LLEN", strokesKey)
+if count >= maxStrokes then
+  return { "MAX_STROKES" }
+end
+
+redis.call("RPUSH", strokesKey, strokeJson)
+redis.call("EXPIRE", strokesKey, ttl)
+
+return { "OK" }
+`;
+
+/**
+ * Atomic Lua script: Redis-backed token-bucket rate limiter keyed by playerId/IP
+ * so reconnecting or opening multiple tabs cannot bypass rate limits.
+ *
+ * KEYS: [bucketKey]
+ * ARGV: [capacity, refillRatePerSec, nowMs, ttlSeconds]
+ */
+const CHECK_RATE_LIMIT_ATOMIC_LUA = `
+local key = KEYS[1]
+local capacity = tonumber(ARGV[1])
+local refillRate = tonumber(ARGV[2])
+local nowMs = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4]) or 60
+
+local data = redis.call("HMGET", key, "tokens", "lastRefill")
+local tokens = tonumber(data[1])
+local lastRefill = tonumber(data[2])
+
+if not tokens or not lastRefill then
+  tokens = capacity - 1
+  redis.call("HSET", key, "tokens", tostring(tokens), "lastRefill", tostring(nowMs))
+  redis.call("EXPIRE", key, ttl)
+  return 1
+end
+
+local elapsedSec = math.max(0, (nowMs - lastRefill) / 1000)
+tokens = math.min(capacity, tokens + elapsedSec * refillRate)
+
+if tokens >= 1 then
+  tokens = tokens - 1
+  redis.call("HSET", key, "tokens", tostring(tokens), "lastRefill", tostring(nowMs))
+  redis.call("EXPIRE", key, ttl)
+  return 1
+end
+
+redis.call("HSET", key, "tokens", tostring(tokens), "lastRefill", tostring(nowMs))
+redis.call("EXPIRE", key, ttl)
+return 0
+`;
+
+/**
+ * Atomic Lua script: claims due scheduled timer jobs from a single Redis Sorted Set
+ * (ZRANGEBYSCORE + ZREM) so only one server instance executes each expired deadline.
+ *
+ * KEYS: [zsetKey]
+ * ARGV: [nowMs, limit]
+ */
+const CLAIM_DUE_DEADLINES_LUA = `
+local key = KEYS[1]
+local nowMs = ARGV[1]
+local limit = tonumber(ARGV[2]) or 20
+
+local due = redis.call("ZRANGEBYSCORE", key, "-inf", nowMs, "LIMIT", 0, limit)
+if #due > 0 then
+  redis.call("ZREM", key, unpack(due))
+end
+return due
+`;
+
+export async function joinPlayerAtomic(
+  roomId: string,
+  playerId: string,
+  profileJson: string,
+  ttlSeconds: number
+): Promise<{ status: "OK"; isReconnect: boolean } | { status: "FULL"; maxPlayers: number }> {
+  const res = (await redis.eval(
+    JOIN_PLAYER_ATOMIC_LUA,
+    2,
+    `room:${roomId}`,
+    `room:${roomId}:players`,
+    playerId,
+    profileJson,
+    ttlSeconds.toString()
+  )) as string[];
+
+  if (res[0] === "FULL") {
+    return { status: "FULL", maxPlayers: parseInt(res[1] || "8", 10) };
+  }
+  return { status: "OK", isReconnect: res[1] === "1" };
+}
+
+export async function appendStrokeAtomic(
+  roomId: string,
+  playerId: string,
+  strokeJson: string,
+  maxStrokes: number,
+  ttlSeconds: number
+): Promise<"OK" | "INVALID_STATUS" | "NOT_DRAWER" | "MAX_STROKES"> {
+  const res = (await redis.eval(
+    APPEND_STROKE_ATOMIC_LUA,
+    2,
+    `room:${roomId}`,
+    `room:${roomId}:strokes`,
+    playerId,
+    strokeJson,
+    maxStrokes.toString(),
+    ttlSeconds.toString()
+  )) as string[];
+
+  return (res[0] || "INVALID_STATUS") as
+    | "OK"
+    | "INVALID_STATUS"
+    | "NOT_DRAWER"
+    | "MAX_STROKES";
+}
+
+export async function checkRateLimitAtomic(
+  bucketKey: string,
+  capacity: number,
+  refillRate: number,
+  ttlSeconds: number = 60
+): Promise<boolean> {
+  const allowed = await redis.eval(
+    CHECK_RATE_LIMIT_ATOMIC_LUA,
+    1,
+    bucketKey,
+    capacity.toString(),
+    refillRate.toString(),
+    Date.now().toString(),
+    ttlSeconds.toString()
+  );
+  return allowed === 1;
+}
+
+export async function claimDueDeadlinesAtomic(
+  zsetKey: string,
+  nowMs: number,
+  limit: number = 25
+): Promise<string[]> {
+  const due = (await redis.eval(
+    CLAIM_DUE_DEADLINES_LUA,
+    1,
+    zsetKey,
+    nowMs.toString(),
+    limit.toString()
+  )) as string[];
+  return Array.isArray(due) ? due : [];
+}
+
+/**
+ * Atomic Lua script: claims transitioning a room back to "waiting" when pausing due
+ * to insufficient players so simultaneous disconnects cannot pause the same room N times.
+ *
+ * KEYS: [roomKey, wordOptionsKey, revealedKey]
+ * ARGV: [ttlSeconds]
+ * Returns: ["CLAIMED", prevTurnEpoch] or ["NOT_CLAIMED"]
+ */
+const CLAIM_ROOM_PAUSE_LUA = `
+local roomKey = KEYS[1]
+local wordOptionsKey = KEYS[2]
+local revealedKey = KEYS[3]
+local ttl = tonumber(ARGV[1]) or 7200
+
+if redis.call("EXISTS", roomKey) == 0 then
+  return { "NOT_CLAIMED" }
+end
+
+local status = redis.call("HGET", roomKey, "status") or ""
+if status == "" or status == "waiting" then
+  return { "NOT_CLAIMED" }
+end
+
+local prevEpoch = redis.call("HGET", roomKey, "turnEpoch") or "0"
+redis.call("HSET", roomKey,
+  "status", "waiting",
+  "currentDrawerId", "",
+  "currentWord", "",
+  "roundEndsAt", ""
+)
+redis.call("HINCRBY", roomKey, "turnEpoch", 1)
+redis.call("EXPIRE", roomKey, ttl)
+redis.call("DEL", wordOptionsKey, revealedKey)
+
+return { "CLAIMED", prevEpoch }
+`;
+
+export async function claimRoomPauseAtomic(
+  roomId: string,
+  ttlSeconds: number
+): Promise<{ claimed: true; prevTurnEpoch: number } | { claimed: false }> {
+  const res = (await redis.eval(
+    CLAIM_ROOM_PAUSE_LUA,
+    3,
+    `room:${roomId}`,
+    `room:${roomId}:wordOptions`,
+    `room:${roomId}:revealed`,
+    ttlSeconds.toString()
+  )) as string[];
+
+  if (res[0] === "CLAIMED") {
+    return { claimed: true, prevTurnEpoch: parseInt(res[1] || "0", 10) };
+  }
+  return { claimed: false };
 }

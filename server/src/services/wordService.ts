@@ -1,10 +1,12 @@
 import { redis } from "../lib/redis.js";
 import { claimWordSelectionAtomic } from "../lib/redisScripts.js";
 import { getRoom, ROOM_TTL } from "./roomService.js";
-import { getRandomWords,maskWord } from "../lib/words.js";
+import { getRandomWords, maskWord } from "../lib/words.js";
 
-
-//retrieves count word options for the room respecting custom words, language, and custom words only settings.
+/**
+ * Generates count word options for the room and stores them in Redis (`wordOptions`)
+ * so both drawer validation and auto-pick timeout use the exact offered set.
+ */
 export async function getWordOptionsForRoom(
   roomId: string,
   count: number = 3
@@ -14,22 +16,43 @@ export async function getWordOptionsForRoom(
   const customWords = await redis.smembers(wordpackKey);
   const lang = room?.language || "English";
 
+  let options: string[];
   if (customWords.length > 0) {
     if (room?.customWordsOnly) {
       const shuffled = [...customWords].sort(() => 0.5 - Math.random());
-      return shuffled.slice(0, count);
+      options = shuffled.slice(0, count);
+    } else {
+      const defaultWords = getRandomWords(count, lang);
+      const combined = Array.from(new Set([...customWords, ...defaultWords]));
+      const shuffled = combined.sort(() => 0.5 - Math.random());
+      options = shuffled.slice(0, count);
     }
-    // Combined pool
-    const defaultWords = getRandomWords(count, lang);
-    const combined = Array.from(new Set([...customWords, ...defaultWords]));
-    const shuffled = combined.sort(() => 0.5 - Math.random());
-    return shuffled.slice(0, count);
+  } else {
+    options = getRandomWords(count, lang);
   }
-  return getRandomWords(count, lang);
+
+  const normalized = options.map((w) => w.trim().toLowerCase()).filter(Boolean);
+  const wordOptionsKey = `room:${roomId}:wordOptions`;
+  const pipeline = redis.pipeline();
+  pipeline.del(wordOptionsKey);
+  if (normalized.length > 0) {
+    pipeline.sadd(wordOptionsKey, ...normalized);
+    pipeline.expire(wordOptionsKey, ROOM_TTL);
+  }
+  await pipeline.exec();
+
+  return normalized;
 }
 
 /**
- * Validates active drawer and atomically transitions room from 'choosing' -> 'drawing'
+ * Returns previously offered word options stored in Redis (for auto-pick or drawer reconnect).
+ */
+export async function getSavedWordOptionsForRoom(roomId: string): Promise<string[]> {
+  return redis.smembers(`room:${roomId}:wordOptions`);
+}
+
+/**
+ * Validates active drawer + offered word option, and atomically transitions room 'choosing' -> 'drawing'.
  */
 export async function selectWordInRoom(
   roomId: string,
@@ -43,6 +66,7 @@ export async function selectWordInRoom(
   maskedWord?: string;
   roundEndsAt?: number;
   duration?: number;
+  turnEpoch?: number;
 }> {
   const room = await getRoom(roomId);
   if (!room) {
@@ -67,6 +91,7 @@ export async function selectWordInRoom(
       ROOM_NOT_FOUND: "Room not found",
       NOT_DRAWER: "Only the active drawer can pick a word",
       NOT_CHOOSING: `Cannot select word in state "${claim.currentStatus || "unknown"}"`,
+      INVALID_WORD: "Selected word was not among the offered options",
     };
     return { success: false, error: errorMap[claim.status] || "Word selection failed" };
   }
@@ -77,5 +102,6 @@ export async function selectWordInRoom(
     maskedWord: masked,
     roundEndsAt: endsAt,
     duration,
+    turnEpoch: claim.turnEpoch,
   };
 }

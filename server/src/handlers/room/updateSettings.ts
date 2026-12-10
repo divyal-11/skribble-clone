@@ -9,6 +9,7 @@ import { getRoom, ROOM_TTL } from "../../services/roomService.js";
 import { redis } from "../../lib/redis.js";
 import { setPlayerTeam } from "../../services/teamService.js";
 import { getRoomPlayers } from "../../services/playerService.js";
+import { updateRoomSettingsPayloadSchema } from "../../lib/schemas.js";
 
 type AppServer = Server<
   ClientToServerEvents,
@@ -26,12 +27,16 @@ type AppSocket = Socket<
 export function handleUpdateSettings(io: AppServer, socket: AppSocket) {
   const playerId = socket.data.playerId;
 
-  socket.on("updateRoomSettings", async ({ roomId, settings }) => {
-    const cleanRoomId = roomId.trim().toUpperCase();
+  socket.on("updateRoomSettings", async (rawPayload) => {
+    const parsed = updateRoomSettingsPayloadSchema.safeParse(rawPayload);
+    if (!parsed.success) return;
+
+    const cleanRoomId = parsed.data.roomId.toUpperCase();
+    const settings = parsed.data.settings;
     const room = await getRoom(cleanRoomId);
 
-    // Only host can modify lobby settings
-    if (!room || room.hostId !== playerId) {
+    // Only host can modify settings while in lobby
+    if (!room || room.hostId !== playerId || room.status !== "waiting") {
       return;
     }
 

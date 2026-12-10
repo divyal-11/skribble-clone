@@ -11,11 +11,9 @@ import {
 } from "../../services/playerService.js";
 import { getRoom } from "../../services/roomService.js";
 import { cleanupSocketRateLimits } from "../../services/rateLimiterService.js";
-import {
-  handleTurnEnd,
-  pauseRoomDueToInsufficientPlayers,
-  stopWordChoiceTimer,
-} from "../../services/timeServices.js";
+import { pauseRoomDueToInsufficientPlayers } from "../../services/timeServices.js";
+import { cancelDeadlines, scheduleDeadline } from "../../services/schedulerService.js";
+import { redis } from "../../lib/redis.js";
 
 type AppServer = Server<
   ClientToServerEvents,
@@ -30,28 +28,31 @@ type AppSocket = Socket<
   SocketData
 >;
 
-// In-memory grace period timers: playerId -> Timeout
-export const disconnectTimers = new Map<string, NodeJS.Timeout>();
-
-export function cancelDisconnectGracePeriod(playerId: string): void {
-  const timer = disconnectTimers.get(playerId);
-  if (timer) {
-    clearTimeout(timer);
-    disconnectTimers.delete(playerId);
-    console.log(`⏱️ Cancelled disconnect grace period for player ${playerId}`);
-  }
+export async function cancelDisconnectGracePeriod(
+  roomId: string,
+  playerId: string
+): Promise<void> {
+  await cancelDeadlines([`grace|${roomId}|${playerId}`]);
 }
 
 export function handleDisconnect(io: AppServer, socket: AppSocket) {
   const playerId = socket.data.playerId;
 
   socket.on("disconnect", async (reason) => {
-    // Clean up rate limiting memory
-    cleanupSocketRateLimits(socket.id);
+    cleanupSocketRateLimits(playerId);
 
     const currentRoomId = socket.data.roomId;
     console.log(`❌ Disconnected: socket=${socket.id} (Reason: ${reason})`);
     if (!currentRoomId) return;
+
+    // Guard against fast browser refresh race: if player already opened a newer socket, ignore old disconnect
+    const activeSocketId = await redis.hget(`room:${currentRoomId}:sockets`, playerId);
+    if (activeSocketId && activeSocketId !== socket.id) {
+      console.log(
+        `⏭️ Ignoring stale disconnect from socket=${socket.id}; player ${playerId} already active on socket=${activeSocketId}`
+      );
+      return;
+    }
 
     const room = await getRoom(currentRoomId);
 
@@ -62,11 +63,9 @@ export function handleDisconnect(io: AppServer, socket: AppSocket) {
       return;
     }
 
-    // Mid-game: mark offline and start 20s grace period
+    // Mid-game: mark offline and schedule 20s grace period in shared Redis ZSET
     await setPlayerConnectionStatus(currentRoomId, playerId, false);
-    cancelDisconnectGracePeriod(playerId);
 
-    // Check if connected players dropped below 2 right now
     const players = await getRoomPlayers(currentRoomId);
     const connectedPlayers = players.filter((p) => p.connected);
     if (connectedPlayers.length < 2) {
@@ -81,47 +80,7 @@ export function handleDisconnect(io: AppServer, socket: AppSocket) {
       return;
     }
 
-    const timer = setTimeout(async () => {
-      disconnectTimers.delete(playerId);
-      console.log(`⌛ Grace period expired for ${playerId} in ${currentRoomId}`);
-
-      const currentRoom = await getRoom(currentRoomId);
-      const { newHostId } = await removePlayerFromRoom(currentRoomId, playerId);
-      io.to(currentRoomId).emit("playerLeft", { playerId, newHostId });
-
-      const currentPlayers = await getRoomPlayers(currentRoomId);
-      const currentConnected = currentPlayers.filter((p) => p.connected);
-
-      // Check if room dropped below 2 connected players
-      if (currentConnected.length < 2) {
-        await pauseRoomDueToInsufficientPlayers(
-          io,
-          currentRoomId,
-          "Not enough connected players"
-        );
-        return;
-      }
-
-      // If the removed player was the active drawer, handle turn wrap-up immediately
-      if (currentRoom && playerId === currentRoom.currentDrawerId) {
-        if (currentRoom.status === "choosing") {
-          console.log(
-            `⏱️ Choosing drawer ${playerId} left permanently. Advancing turn.`
-          );
-          stopWordChoiceTimer(currentRoomId);
-          await handleTurnEnd(io, currentRoomId, "Drawer disconnected!", {
-            allowChoosing: true,
-          });
-        } else if (currentRoom.status === "drawing") {
-          console.log(
-            `⏱️ Active drawer ${playerId} left permanently. Ending turn early.`
-          );
-          await handleTurnEnd(io, currentRoomId, "Drawer disconnected!");
-        }
-      }
-    }, 20000);
-
-    disconnectTimers.set(playerId, timer);
+    await scheduleDeadline(`grace|${currentRoomId}|${playerId}`, Date.now() + 20_000);
+    console.log(`⏱️ Scheduled 20s Redis disconnect grace period for ${playerId} in ${currentRoomId}`);
   });
 }
-

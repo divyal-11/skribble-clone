@@ -12,8 +12,9 @@ import { getRoom } from "../../services/roomService.js";
 import {
   handleTurnEnd,
   pauseRoomDueToInsufficientPlayers,
-  stopWordChoiceTimer,
 } from "../../services/timeServices.js";
+import { cancelDisconnectGracePeriod } from "./disconnect.js";
+import { leaveRoomPayloadSchema } from "../../lib/schemas.js";
 
 type AppServer = Server<
   ClientToServerEvents,
@@ -31,9 +32,14 @@ type AppSocket = Socket<
 export function handleLeaveRoom(io: AppServer, socket: AppSocket) {
   const playerId = socket.data.playerId;
 
-  socket.on("leaveRoom", async ({ roomId }) => {
-    const cleanRoomId = roomId.trim().toUpperCase();
+  socket.on("leaveRoom", async (rawPayload) => {
+    const parsed = leaveRoomPayloadSchema.safeParse(rawPayload);
+    if (!parsed.success) return;
+
+    const cleanRoomId = parsed.data.roomId.toUpperCase();
     console.log(`👋 ${playerId} explicitly left room ${cleanRoomId}`);
+
+    await cancelDisconnectGracePeriod(cleanRoomId, playerId);
 
     const roomBefore = await getRoom(cleanRoomId);
     const { newHostId } = await removePlayerFromRoom(cleanRoomId, playerId);
@@ -58,7 +64,6 @@ export function handleLeaveRoom(io: AppServer, socket: AppSocket) {
 
     if (playerId === roomBefore.currentDrawerId) {
       if (roomBefore.status === "choosing") {
-        stopWordChoiceTimer(cleanRoomId);
         await handleTurnEnd(io, cleanRoomId, "Drawer left!", {
           allowChoosing: true,
         });
@@ -68,4 +73,3 @@ export function handleLeaveRoom(io: AppServer, socket: AppSocket) {
     }
   });
 }
-

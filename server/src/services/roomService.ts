@@ -18,6 +18,8 @@ export interface RoomMeta {
   turnOrder?: string[];
   currentDrawerId?: string;
   currentWord?: string;
+  roundEndsAt?: number;
+  turnEpoch?: number;
 }
 
 export function generateRoomCode(): string {
@@ -49,5 +51,7 @@ export async function getRoom(roomId: string): Promise<RoomMeta | null> {
     turnOrder: data.turnOrder ? JSON.parse(data.turnOrder) : undefined,
     currentDrawerId: data.currentDrawerId || undefined,
     currentWord: data.currentWord || undefined,
+    roundEndsAt: data.roundEndsAt ? parseInt(data.roundEndsAt, 10) : undefined,
+    turnEpoch: data.turnEpoch ? parseInt(data.turnEpoch, 10) : 0,
   };
 }
